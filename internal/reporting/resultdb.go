@@ -27,8 +27,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	resultpb "go.chromium.org/luci/resultdb/proto/v1"
 	sinkpb "go.chromium.org/luci/resultdb/sink/proto/v1"
@@ -209,16 +211,30 @@ func makeTagsUniqueAndValid(tags []*resultpb.StringPair) ([]*resultpb.StringPair
 	return uniqueTags, ""
 }
 
-func maybeTruncateMessage(msg string, tagMsg string, maxSize int) string {
+func maybeTruncateMessage(msg string, tagMsg string, maxSize int, isHTML bool) string {
 	truncationNotice := "... (truncated)"
-	if len(msg)+len(tagMsg) > maxSize {
-		sizeToRemove := len(truncationNotice) + len(tagMsg)
-		// TODO(olivernewman): Be careful not to truncate in the middle of an
-		// HTML tag.
-		return msg[:maxSize-sizeToRemove] + truncationNotice + tagMsg
-	} else {
+	if len(msg)+len(tagMsg) <= maxSize {
 		return msg + tagMsg
 	}
+	limit := max(maxSize-len(truncationNotice)-len(tagMsg), 0)
+	// Avoid splitting a multi-byte UTF-8 rune.
+	for limit > 0 && !utf8.RuneStart(msg[limit]) {
+		limit--
+	}
+	truncated := msg[:limit]
+	if isHTML {
+		// Avoid truncating in the middle of an HTML tag (e.g. "<br>") or entity
+		// (e.g. "&quot;").
+		if open := strings.LastIndexByte(truncated, '<'); open > strings.LastIndexByte(truncated, '>') {
+			truncated = truncated[:open]
+		}
+		if amp := strings.LastIndexByte(truncated, '&'); amp > strings.LastIndexByte(truncated, ';') {
+			if !strings.ContainsAny(truncated[amp:], " \t\n<>") {
+				truncated = truncated[:amp]
+			}
+		}
+	}
+	return truncated + truncationNotice + tagMsg
 }
 
 func (l *luci) CheckCompleted(ctx context.Context, check string, start time.Time, d time.Duration, level engine.Level, err error) {
@@ -227,7 +243,7 @@ func (l *luci) CheckCompleted(ctx context.Context, check string, start time.Time
 	r.Duration = durationpb.New(d)
 	if err != nil {
 		r.Status = resultpb.TestStatus_CRASH
-		msg := maybeTruncateMessage(err.Error(), "", resultDBMaxFailureReasonLength)
+		msg := maybeTruncateMessage(err.Error(), "", resultDBMaxFailureReasonLength, false)
 		r.FailureReason = &resultpb.FailureReason{PrimaryErrorMessage: msg}
 		if stackerr, ok := errors.AsType[engine.BacktraceableError](err); ok {
 			backtrace := html.EscapeString(err.Error() + "\n\n" + stackerr.Backtrace())
@@ -241,7 +257,7 @@ func (l *luci) CheckCompleted(ctx context.Context, check string, start time.Time
 	}
 	// TODO(maruel): Tag r.Tags with "shac".
 	tags, tagMsg := makeTagsUniqueAndValid(r.Tags)
-	r.SummaryHtml = maybeTruncateMessage(r.SummaryHtml, tagMsg, resultDBMaxSummaryHTMLLength)
+	r.SummaryHtml = maybeTruncateMessage(r.SummaryHtml, tagMsg, resultDBMaxSummaryHTMLLength, true)
 	r.Tags = tags
 	l.mu.Lock()
 	delete(l.liveChecks, check)

@@ -332,3 +332,76 @@ func TestLuciCheckCompleted_FailLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestMaybeTruncateMessage(t *testing.T) {
+	t.Parallel()
+	const notice = "... (truncated)"
+	suffix := strings.Repeat("x", 30)
+	tests := []struct {
+		name    string
+		msg     string
+		tagMsg  string
+		maxSize int
+		isHTML  bool
+		want    string
+	}{
+		{
+			name:    "no truncation needed",
+			msg:     "hello<br>",
+			maxSize: 50,
+			isHTML:  true,
+			want:    "hello<br>",
+		},
+		{
+			name:    "avoid splitting HTML tag",
+			msg:     "hello<br>" + suffix,
+			maxSize: len("hello<b") + len(notice),
+			isHTML:  true,
+			want:    "hello" + notice,
+		},
+		{
+			name:    "complete HTML tag preserved",
+			msg:     "hello<br>" + suffix,
+			maxSize: len("hello<br>") + len(notice),
+			isHTML:  true,
+			want:    "hello<br>" + notice,
+		},
+		{
+			name:    "avoid splitting HTML entity",
+			msg:     "a &quot;b&quot;" + suffix,
+			maxSize: len("a &quo") + len(notice),
+			isHTML:  true,
+			want:    "a " + notice,
+		},
+		{
+			name:    "plain text preserves lone angle bracket and ampersand",
+			msg:     "fail: want len(x) < 5, got &foo" + suffix,
+			maxSize: len("fail: want len(x) < 5, got &fo") + len(notice),
+			isHTML:  false,
+			want:    "fail: want len(x) < 5, got &fo" + notice,
+		},
+		{
+			name:    "with tagMsg",
+			msg:     "hello<br>" + suffix,
+			tagMsg:  "\n<br>dropped tags",
+			maxSize: len("hello<b") + len(notice) + len("\n<br>dropped tags"),
+			isHTML:  true,
+			want:    "hello" + notice + "\n<br>dropped tags",
+		},
+		{
+			name:    "avoid splitting multi-byte UTF-8 rune",
+			msg:     "hello 📈 " + suffix,
+			maxSize: len("hello ") + 2 + len(notice),
+			isHTML:  false,
+			want:    "hello " + notice,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := maybeTruncateMessage(tc.msg, tc.tagMsg, tc.maxSize, tc.isHTML); got != tc.want {
+				t.Errorf("maybeTruncateMessage(%q, %q, %d, %v) = %q, want %q", tc.msg, tc.tagMsg, tc.maxSize, tc.isHTML, got, tc.want)
+			}
+		})
+	}
+}
