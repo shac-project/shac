@@ -306,6 +306,66 @@ func TestResultDBCheckCompletedException(t *testing.T) {
 	}
 }
 
+func TestSendData_Retries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries transient 503 and succeeds", func(t *testing.T) {
+		t.Parallel()
+		attempts := 0
+		var gotBody string
+		server := httptest.NewServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+			b, _ := io.ReadAll(req.Body)
+			_ = req.Body.Close()
+			attempts++
+			if attempts < 3 {
+				resp.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			gotBody = string(b)
+			resp.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		sink := &resultSinkContext{
+			AuthToken:      "s3cr3t",
+			ResultSinkAddr: strings.TrimPrefix(server.URL, "http://"),
+			retryBaseDelay: time.Nanosecond,
+		}
+		if err := sink.sendData(t.Context(), server.Client(), "ReportTestResults", []byte(`{"testResults":[]}`)); err != nil {
+			t.Fatalf("sendData() unexpected error: %v", err)
+		}
+		if attempts != 3 {
+			t.Errorf("attempts = %d, want 3", attempts)
+		}
+		if gotBody != `{"testResults":[]}` {
+			t.Errorf("gotBody = %q, want %q", gotBody, `{"testResults":[]}`)
+		}
+	})
+
+	t.Run("does not retry 400 client error", func(t *testing.T) {
+		t.Parallel()
+		attempts := 0
+		server := httptest.NewServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+			attempts++
+			resp.WriteHeader(http.StatusBadRequest)
+		}))
+		defer server.Close()
+
+		sink := &resultSinkContext{
+			AuthToken:      "s3cr3t",
+			ResultSinkAddr: strings.TrimPrefix(server.URL, "http://"),
+			retryBaseDelay: time.Nanosecond,
+		}
+		err := sink.sendData(t.Context(), server.Client(), "ReportTestResults", []byte(`{}`))
+		if err == nil || !strings.Contains(err.Error(), "Bad Request (400)") {
+			t.Fatalf("sendData() error = %v, want Bad Request (400)", err)
+		}
+		if attempts != 1 {
+			t.Errorf("attempts = %d, want 1", attempts)
+		}
+	})
+}
+
 func TestLuciCheckCompleted_FailLevel(t *testing.T) {
 	t.Parallel()
 	data := []struct {

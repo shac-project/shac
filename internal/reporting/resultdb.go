@@ -118,7 +118,6 @@ func (l *luci) init(ctx context.Context) error {
 					// even if one upload attempt fails.
 					return marshalErr
 				}
-				// TODO(olivernewman): Implement HTTP retries.
 				return r.sendData(ctx, client, "ReportTestResults", b)
 			})
 		}
@@ -297,6 +296,7 @@ type luciContext struct {
 type resultSinkContext struct {
 	AuthToken      string `json:"auth_token"`
 	ResultSinkAddr string `json:"address"`
+	retryBaseDelay time.Duration
 }
 
 type resultDB struct {
@@ -308,28 +308,51 @@ type resultDBInvocation struct {
 }
 
 func (r *resultSinkContext) sendData(ctx context.Context, client *http.Client, endpoint string, data []byte) error {
+	const maxAttempts = 4
+	baseDelay := r.retryBaseDelay
+	if baseDelay == 0 {
+		baseDelay = 100 * time.Millisecond
+	}
 	url := fmt.Sprintf("http://%s/prpc/luci.resultsink.v1.Sink/%s", r.ResultSinkAddr, endpoint)
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
-	if err != nil {
-		return err
+	var lastErr error
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(baseDelay << (attempt - 1)):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
+		if err != nil {
+			return err
+		}
+		// ResultSink HTTP authorization scheme is documented at
+		// https://crsrc.org/i/go/src/go.chromium.org/luci/resultdb/sink/proto/v1/sink.proto;l=30
+		req.Header.Add("Authorization", "ResultSink "+r.AuthToken)
+		req.Header.Add("Accept", "application/json")
+		req.Header.Add("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			lastErr = err
+			continue
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		if err2 := resp.Body.Close(); err == nil {
+			err = err2
+		}
+		if resp.StatusCode == http.StatusOK {
+			return err
+		}
+		lastErr = fmt.Errorf("ResultDB HTTP Request error: %s (%d)", http.StatusText(resp.StatusCode), resp.StatusCode)
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < http.StatusInternalServerError {
+			return lastErr
+		}
 	}
-	// ResultSink HTTP authorization scheme is documented at
-	// https://crsrc.org/i/go/src/go.chromium.org/luci/resultdb/sink/proto/v1/sink.proto;l=30
-	req.Header.Add("Authorization", "ResultSink "+r.AuthToken)
-	req.Header.Add("Accept", "application/json")
-	req.Header.Add("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(io.Discard, resp.Body)
-	if err2 := resp.Body.Close(); err == nil {
-		err = err2
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ResultDB HTTP Request error: %s (%d)", http.StatusText(resp.StatusCode), resp.StatusCode)
-	}
-	return err
+	return lastErr
 }
 
 // resultSinkCtx returns the rdb stream port if available.
