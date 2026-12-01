@@ -144,6 +144,9 @@ func (s *shacState) fmtCommand() string {
 	if s.ignoreUntracked {
 		args = append(args, "--no-untracked")
 	}
+	if s.diffBase != "" {
+		args = append(args, "--diff-base="+s.diffBase)
+	}
 	args = append(args, s.files...)
 	return strings.Join(args, " ")
 }

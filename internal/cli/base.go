@@ -28,6 +28,7 @@ type commandBase struct {
 	cwd         string
 	allFiles    bool
 	noUntracked bool
+	diffBase    string
 	entryPoint  string
 	noRecurse   bool
 	allowList   []string
@@ -41,6 +42,7 @@ func (c *commandBase) SetFlags(f *flag.FlagSet) {
 	f.StringVarP(&c.cwd, "cwd", "C", ".", "directory in which to run shac")
 	f.BoolVar(&c.allFiles, "all", false, "checks all files instead of only affected files")
 	f.BoolVar(&c.noUntracked, "no-untracked", false, "ignore untracked files in git checkouts (explicit file arguments are still analyzed)")
+	f.StringVar(&c.diffBase, "diff-base", "", "git revision to compare against instead of automatically detecting upstream")
 	f.BoolVar(&c.noRecurse, "no-recurse", false, "do not look for shac.star files recursively")
 	f.StringVar(&c.entryPoint, "entrypoint", engine.DefaultEntryPoint, "basename of Starlark files to run")
 	f.StringSliceVar(&c.allowList, "only", nil, "comma-separated allowlist of checks to run (supports '*' globs); by default all checks are run")
@@ -55,6 +57,7 @@ func (c *commandBase) options(files []string) engine.Options {
 		Dir:             c.cwd,
 		AllFiles:        c.allFiles,
 		IgnoreUntracked: c.noUntracked,
+		DiffBase:        c.diffBase,
 		Files:           files,
 		Recurse:         !c.noRecurse,
 		Vars:            c.vars,

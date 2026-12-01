@@ -3003,6 +3003,162 @@ func TestRun_SCM_Git_NoParent(t *testing.T) {
 	})
 }
 
+func TestRun_SCM_Git_DiffBase(t *testing.T) {
+	t.Parallel()
+
+	setupStackedRepo := func(t *testing.T) string {
+		t.Helper()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+		runGit(t, root, "remote", "add", "origin", "https://example.com/repo.git")
+
+		writeFile(t, root, "shared.txt", "line 1\n")
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			"  commits = [c.message.strip() for c in ctx.scm.commits()]",
+			"  print('commits=%s' % commits)",
+			"  affected = ctx.scm.affected_files()",
+			"  for path, meta in sorted(affected.items()):",
+			"    lines = [(n, l) for n, l in meta.affected_lines()]",
+			"    changed = [(n, l) for n, l in meta.affected_lines(changed_only = True)]",
+			"    print('%s action=%s lines=%s changed=%s' % (path, meta.action, lines, changed))",
+			"",
+			"shac.register_check(cb)",
+		)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "base commit")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+		// First unsubmitted commit in stack.
+		writeFile(t, root, "local1.txt", "local 1\n")
+		writeFile(t, root, "shared.txt", "line 1\nfrom commit 1\n")
+		runGit(t, root, "add", "local1.txt", "shared.txt")
+		runGit(t, root, "commit", "-m", "local commit 1")
+
+		// Second unsubmitted commit in stack.
+		writeFile(t, root, "local2.txt", "local 2\n")
+		writeFile(t, root, "shared.txt", "line 1\nfrom commit 1\nfrom commit 2\n")
+		runGit(t, root, "add", "local2.txt", "shared.txt")
+		runGit(t, root, "commit", "-m", "local commit 2")
+		return root
+	}
+
+	t.Run("stacked_commits", func(t *testing.T) {
+		t.Parallel()
+		root := setupStackedRepo(t)
+
+		cases := []struct {
+			name     string
+			diffBase string
+			allFiles bool
+			want     string
+		}{
+			{
+				name: "auto_upstream",
+				want: "[//shac.star:3] commits=[\"local commit 2\", \"local commit 1\"]\n" +
+					"[//shac.star:8] local1.txt action=A lines=[(1, \"local 1\")] changed=[(1, \"local 1\")]\n" +
+					"[//shac.star:8] local2.txt action=A lines=[(1, \"local 2\")] changed=[(1, \"local 2\")]\n" +
+					"[//shac.star:8] shared.txt action=M lines=[(2, \"from commit 1\"), (3, \"from commit 2\")] changed=[(2, \"from commit 1\"), (3, \"from commit 2\")]\n",
+			},
+			{
+				name:     "HEAD~1",
+				diffBase: "HEAD~1",
+				want: "[//shac.star:3] commits=[\"local commit 2\"]\n" +
+					"[//shac.star:8] local2.txt action=A lines=[(1, \"local 2\")] changed=[(1, \"local 2\")]\n" +
+					"[//shac.star:8] shared.txt action=M lines=[(3, \"from commit 2\")] changed=[(3, \"from commit 2\")]\n",
+			},
+			{
+				name:     "all_files_with_HEAD~1",
+				diffBase: "HEAD~1",
+				allFiles: true,
+				want: "[//shac.star:3] commits=[\"local commit 2\"]\n" +
+					"[//shac.star:8] local1.txt action= lines=[(1, \"local 1\"), (2, \"\")] changed=[]\n" +
+					"[//shac.star:8] local2.txt action=A lines=[(1, \"local 2\"), (2, \"\")] changed=[(1, \"local 2\")]\n" +
+					"[//shac.star:8] shac.star action= lines=[(1, \"def cb(ctx):\"), (2, \"  commits = [c.message.strip() for c in ctx.scm.commits()]\"), (3, \"  print('commits=%s' % commits)\"), (4, \"  affected = ctx.scm.affected_files()\"), (5, \"  for path, meta in sorted(affected.items()):\"), (6, \"    lines = [(n, l) for n, l in meta.affected_lines()]\"), (7, \"    changed = [(n, l) for n, l in meta.affected_lines(changed_only = True)]\"), (8, \"    print('%s action=%s lines=%s changed=%s' % (path, meta.action, lines, changed))\"), (9, \"\"), (10, \"shac.register_check(cb)\")] changed=[]\n" +
+					"[//shac.star:8] shared.txt action=M lines=[(1, \"line 1\"), (2, \"from commit 1\"), (3, \"from commit 2\"), (4, \"\")] changed=[(3, \"from commit 2\")]\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := reportPrint{t: t}
+				if err := Run(t.Context(), &Options{Report: &r, Dir: root, DiffBase: tc.diffBase, AllFiles: tc.allFiles}); err != nil {
+					t.Fatal(err)
+				}
+				if diff := cmp.Diff(tc.want, r.b.String()); diff != "" {
+					t.Fatalf("mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
+	t.Run("diverged_branch", func(t *testing.T) {
+		t.Parallel()
+		root := setupStackedRepo(t)
+
+		// Advance refs/remotes/origin/main so it diverges from the feature
+		// branch, and verify --diff-base=refs/remotes/origin/main uses the
+		// merge-base rather than treating origin/main changes as local diffs.
+		runGit(t, root, "checkout", "-b", "feature")
+		runGit(t, root, "checkout", "--detach", "refs/remotes/origin/main")
+		writeFile(t, root, "origin_only.txt", "origin only\n")
+		runGit(t, root, "add", "origin_only.txt")
+		runGit(t, root, "commit", "-m", "origin commit")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+		runGit(t, root, "checkout", "feature")
+
+		r := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &r, Dir: root, DiffBase: "refs/remotes/origin/main"}); err != nil {
+			t.Fatal(err)
+		}
+		want := "[//shac.star:3] commits=[\"local commit 2\", \"local commit 1\"]\n" +
+			"[//shac.star:8] local1.txt action=A lines=[(1, \"local 1\")] changed=[(1, \"local 1\")]\n" +
+			"[//shac.star:8] local2.txt action=A lines=[(1, \"local 2\")] changed=[(1, \"local 2\")]\n" +
+			"[//shac.star:8] shared.txt action=M lines=[(2, \"from commit 1\"), (3, \"from commit 2\")] changed=[(2, \"from commit 1\"), (3, \"from commit 2\")]\n"
+		if diff := cmp.Diff(want, r.b.String()); diff != "" {
+			t.Fatalf("diverged diff base mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		t.Parallel()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+		writeFile(t, root, "shac.star", "def cb(ctx): pass\nshac.register_check(cb)")
+		runGit(t, root, "add", "shac.star")
+		runGit(t, root, "commit", "-m", "initial")
+
+		// Create an unrelated orphan branch to test merge-base failure.
+		runGit(t, root, "branch", "orig")
+		runGit(t, root, "checkout", "--orphan", "unrelated")
+		runGit(t, root, "commit", "-m", "orphan")
+		runGit(t, root, "checkout", "orig")
+
+		errorCases := []struct {
+			rev     string
+			wantErr string
+		}{
+			{rev: "does-not-exist", wantErr: `invalid diff base revision "does-not-exist"`},
+			{rev: "HEAD^{tree}", wantErr: `invalid diff base revision "HEAD^{tree}"`},
+			{rev: "-invalid-flag", wantErr: `invalid diff base revision "-invalid-flag"`},
+			{rev: "^HEAD", wantErr: `invalid diff base revision "^HEAD": leading '^' is not allowed`},
+			{rev: "unrelated", wantErr: `failed to find merge-base between "unrelated" and HEAD`},
+		}
+		for _, tc := range errorCases {
+			err := Run(t.Context(), &Options{Report: &reportNoPrint{t: t}, Dir: root, DiffBase: tc.rev})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Run(DiffBase=%q) error = %v, want error containing %q", tc.rev, err, tc.wantErr)
+			}
+		}
+
+		nonGit := t.TempDir()
+		writeFile(t, nonGit, "shac.star", "def cb(ctx): pass\nshac.register_check(cb)")
+		err := Run(t.Context(), &Options{Report: &reportNoPrint{t: t}, Dir: nonGit, DiffBase: "HEAD~1"})
+		if err == nil || !strings.Contains(err.Error(), "--diff-base requires a git repository") {
+			t.Errorf("Run(non-git, DiffBase=HEAD~1) error = %v, want --diff-base requires a git repository", err)
+		}
+	})
+}
+
 // TestTestDataFailOrThrow runs all the files under testdata/fail_or_throw/.
 //
 // These test cases call fail() or throw an exception.
@@ -3825,6 +3981,7 @@ func TestRun_FormatterDefaultMessage(t *testing.T) {
 		name            string
 		allFiles        bool
 		ignoreUntracked bool
+		diffBase        string
 		files           []string
 		want            string
 	}{
@@ -3836,6 +3993,11 @@ func TestRun_FormatterDefaultMessage(t *testing.T) {
 			name:            "no untracked",
 			ignoreUntracked: true,
 			want:            "File not formatted. Run `shac fmt --no-untracked` to fix.",
+		},
+		{
+			name:     "diff base",
+			diffBase: "HEAD~1",
+			want:     "File not formatted. Run `shac fmt --diff-base=HEAD~1` to fix.",
 		},
 		{
 			name:     "all files",
@@ -3875,6 +4037,13 @@ func TestRun_FormatterDefaultMessage(t *testing.T) {
 				"",
 				"shac.register_check(shac.check(cb, formatter = True))",
 			)
+			if data[i].diffBase != "" {
+				initGit(t, root)
+				runGit(t, root, "add", "shac.star")
+				runGit(t, root, "commit", "-m", "initial")
+				runGit(t, root, "add", "file.txt")
+				runGit(t, root, "commit", "-m", "add file.txt")
+			}
 			var files []string
 			for _, f := range data[i].files {
 				files = append(files, filepath.Join(root, f))
@@ -3885,6 +4054,7 @@ func TestRun_FormatterDefaultMessage(t *testing.T) {
 				Dir:             root,
 				AllFiles:        data[i].allFiles,
 				IgnoreUntracked: data[i].ignoreUntracked,
+				DiffBase:        data[i].diffBase,
 				Files:           files,
 				EntryPoint:      "shac.star",
 			}

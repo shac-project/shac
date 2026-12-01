@@ -560,10 +560,10 @@ func (s *subdirSCM) commits(ctx context.Context) ([]scmCommit, error) {
 // getSCM returns the scmCheckout implementation relevant for directory root.
 //
 // root is must be a clean path.
-func getSCM(ctx context.Context, root string, allFiles bool, ignoreUntracked bool) (scmCheckout, error) {
+func getSCM(ctx context.Context, root string, allFiles bool, ignoreUntracked bool, diffBase string) (scmCheckout, error) {
 	// Flip to POSIX style path.
 	root = strings.ReplaceAll(root, string(os.PathSeparator), "/")
-	g := &gitCheckout{returnAll: allFiles, ignoreUntracked: ignoreUntracked, checkoutRoot: root}
+	g := &gitCheckout{returnAll: allFiles, ignoreUntracked: ignoreUntracked, diffBase: diffBase, checkoutRoot: root}
 	err := g.init(ctx)
 	if err == nil {
 		if g.checkoutRoot != root {
@@ -588,8 +588,14 @@ func getSCM(ctx context.Context, root string, allFiles bool, ignoreUntracked boo
 		return g, nil
 	}
 	if errors.Is(err, exec.ErrNotFound) {
+		if diffBase != "" {
+			return nil, fmt.Errorf("--diff-base requires git: %w", err)
+		}
 		log.Printf("git not detected on $PATH")
 	} else if strings.Contains(err.Error(), "not a git repository") {
+		if diffBase != "" {
+			return nil, errors.New("--diff-base requires a git repository")
+		}
 		log.Printf("current working directory is not a git repository")
 	} else {
 		// Any other error is fatal, `g.err` will be set and cause execution to
@@ -688,6 +694,7 @@ type gitCheckout struct {
 	// Configuration.
 	returnAll       bool
 	ignoreUntracked bool
+	diffBase        string
 
 	// Detected environment at initialization.
 	// checkoutRoot is a POSIX path.
@@ -708,6 +715,28 @@ func (g *gitCheckout) init(ctx context.Context) error {
 	if g.err != nil {
 		// Not worth continuing.
 		return g.err
+	}
+	if g.diffBase != "" {
+		if strings.HasPrefix(g.diffBase, "^") {
+			g.err = fmt.Errorf("invalid diff base revision %q: leading '^' is not allowed", g.diffBase)
+			return g.err
+		}
+		hash, err := runGitCmd(ctx, g.checkoutRoot, "rev-parse", "--verify", "--end-of-options", g.diffBase+"^{commit}")
+		if err != nil {
+			g.err = fmt.Errorf("invalid diff base revision %q: %w", g.diffBase, err)
+			return g.err
+		}
+		// Compare against the merge-base with the diff base revision rather
+		// than the revision directly so commits that landed on a diverged
+		// branch are not treated as local changes.
+		mergeBase, err := runGitCmd(ctx, g.checkoutRoot, "merge-base", hash, "HEAD")
+		if err != nil {
+			g.err = fmt.Errorf("failed to find merge-base between %q and HEAD: %w", g.diffBase, err)
+			return g.err
+		}
+		g.upstream.ref = g.diffBase
+		g.upstream.hash = mergeBase
+		return nil
 	}
 	isNonDefaultBranch := g.head.ref != "HEAD" && !g.isDefaultBranch(ctx, g.head.ref)
 	if upstreamRef, err := runGitCmd(ctx, g.checkoutRoot, "rev-parse", "--abbrev-ref=strict", "--symbolic-full-name", "@{u}"); err == nil {

@@ -581,8 +581,8 @@ ctx.scm.root is the absolute path to the project root.
 Returns affected files as determined by the SCM.
 
 If shac detected that the tree is managed by a source control management
-system, e.g. git, it will detect the upstream branch and return only the files
-currently modified.
+system, e.g. git, it will detect the upstream branch (or use the revision
+passed to `--diff-base`) and return only the files currently modified.
 
 If the current directory is not controlled by a SCM, the result is equivalent
 to ctx.scm.all_files().
@@ -678,7 +678,7 @@ See ctx.scm.affected_files() for details about `affected_lines()`.
 
 ## ctx.scm.commits
 
-Returns the list of commits since the upstream.
+Returns the list of commits since the upstream (auto-detected, or set with `--diff-base`).
 
 ### Example
 

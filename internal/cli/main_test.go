@@ -104,6 +104,11 @@ func TestMainErr(t *testing.T) {
 			return []string{"check", "-C", root, "--only"},
 				"flag needs an argument: --only"
 		},
+		"--diff-base flag without value": func(t *testing.T) ([]string, string) {
+			root := t.TempDir()
+			return []string{"check", "-C", root, "--diff-base"},
+				"flag needs an argument: --diff-base"
+		},
 		"allowlist with invalid check": func(t *testing.T) ([]string, string) {
 			root := t.TempDir()
 			writeFile(t, root, "shac.star", "def cb(ctx): pass\nshac.register_check(cb)")
@@ -302,9 +307,8 @@ func TestMainCheck_JSONOutputNestedShacStar(t *testing.T) {
 	}
 }
 
-func TestMain_NoUntracked(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
+func initTestGit(t *testing.T, root string) func(args ...string) {
+	t.Helper()
 	runGit := func(args ...string) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "git", args...)
@@ -329,6 +333,13 @@ func TestMain_NoUntracked(t *testing.T) {
 	runGit("init")
 	runGit("config", "user.email", "test@example.com")
 	runGit("config", "user.name", "Test")
+	return runGit
+}
+
+func TestMain_NoUntracked(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	runGit := initTestGit(t, root)
 	writeFile(t, root, "tracked.txt", "initial\n")
 	writeFile(t, root, "shac.star", ""+
 		"def fmt_txt(ctx):\n"+
@@ -373,6 +384,66 @@ func TestMain_NoUntracked(t *testing.T) {
 	}
 	if err := Main(t.Context(), []string{"shac", "check", "--quiet", "-C", root}); err == nil {
 		t.Fatal("shac check without --no-untracked unexpectedly succeeded; expected failure on untracked.txt")
+	}
+}
+
+func TestMain_DiffBase(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	runGit := initTestGit(t, root)
+	writeFile(t, root, "shac.star", `def fmt_txt(ctx):
+    for f in ctx.scm.affected_files(glob = "*.txt"):
+        content = str(ctx.io.read_file(f))
+        if content != "formatted\n":
+            ctx.emit.finding(
+                level = "error",
+                message = "needs format",
+                filepath = f,
+                replacements = ["formatted\n"],
+            )
+shac.register_check(shac.check(fmt_txt, formatter = True))
+`)
+	writeFile(t, root, "base.txt", "formatted\n")
+	runGit("add", "shac.star", "base.txt")
+	runGit("commit", "-m", "Base commit")
+	runGit("update-ref", "refs/remotes/origin/main", "HEAD")
+
+	// First commit in stack leaves first.txt unformatted.
+	writeFile(t, root, "first.txt", "unformatted\n")
+	runGit("add", "first.txt")
+	runGit("commit", "-m", "First commit")
+
+	// Second commit in stack leaves second.txt unformatted.
+	writeFile(t, root, "second.txt", "unformatted\n")
+	runGit("add", "second.txt")
+	runGit("commit", "-m", "Second commit")
+
+	for _, subcmd := range []string{"fmt", "fix"} {
+		writeFile(t, root, "second.txt", "unformatted\n")
+		if err := Main(t.Context(), []string{"shac", subcmd, "--quiet", "--diff-base=HEAD~1", "-C", root}); err != nil {
+			t.Fatalf("shac %s --diff-base=HEAD~1 failed: %v", subcmd, err)
+		}
+		gotFirst, err := os.ReadFile(filepath.Join(root, "first.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotFirst) != "unformatted\n" {
+			t.Errorf("after %s, first.txt = %q, want %q", subcmd, gotFirst, "unformatted\n")
+		}
+		gotSecond, err := os.ReadFile(filepath.Join(root, "second.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotSecond) != "formatted\n" {
+			t.Errorf("after %s, second.txt = %q, want %q", subcmd, gotSecond, "formatted\n")
+		}
+	}
+
+	if err := Main(t.Context(), []string{"shac", "check", "--quiet", "--diff-base=HEAD~1", "-C", root}); err != nil {
+		t.Fatalf("shac check --diff-base=HEAD~1 failed: %v", err)
+	}
+	if err := Main(t.Context(), []string{"shac", "check", "--quiet", "-C", root}); err == nil {
+		t.Fatal("shac check without --diff-base unexpectedly succeeded; expected failure on first.txt")
 	}
 }
 

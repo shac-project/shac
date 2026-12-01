@@ -510,8 +510,8 @@ def _ctx_scm_affected_files(glob = None, include_deleted = False, include_symlin
     """Returns affected files as determined by the SCM.
 
     If shac detected that the tree is managed by a source control management
-    system, e.g. git, it will detect the upstream branch and return only the files
-    currently modified.
+    system, e.g. git, it will detect the upstream branch (or use the revision
+    passed to `--diff-base`) and return only the files currently modified.
 
     If the current directory is not controlled by a SCM, the result is equivalent
     to ctx.scm.all_files().
@@ -577,7 +577,7 @@ def _ctx_scm_affected_files(glob = None, include_deleted = False, include_symlin
     pass
 
 def _ctx_scm_commits():
-    """Returns the list of commits since the upstream.
+    """Returns the list of commits since the upstream (auto-detected, or set with `--diff-base`).
 
     Example:
       ```python

@@ -382,6 +382,10 @@ type Options struct {
 	// (both affected_files() and all_files()). Explicitly passed file
 	// arguments are still analyzed.
 	IgnoreUntracked bool
+	// DiffBase overrides automatic upstream revision detection in git checkouts,
+	// causing affected files, affected lines, and commits to be computed
+	// relative to the given git revision.
+	DiffBase string
 	// Recurse tells the engine to run all Main files found in subdirectories.
 	Recurse bool
 	// Filter controls which checks run.
@@ -546,7 +550,7 @@ func runInner(ctx context.Context, o *Options, tmpdir string) error {
 		return err
 	}
 
-	rawSCM, err := getSCM(ctx, root, o.AllFiles, o.IgnoreUntracked)
+	rawSCM, err := getSCM(ctx, root, o.AllFiles, o.IgnoreUntracked, o.DiffBase)
 	if err != nil {
 		return err
 	}
@@ -643,6 +647,7 @@ func runInner(ctx context.Context, o *Options, tmpdir string) error {
 		return &shacState{
 			allFiles:                  o.AllFiles,
 			ignoreUntracked:           o.IgnoreUntracked,
+			diffBase:                  o.DiffBase,
 			files:                     o.Files,
 			allowNetwork:              doc.AllowNetwork,
 			env:                       &env,
@@ -976,6 +981,8 @@ type shacConfig struct {
 	allFiles bool
 	// ignoreUntracked is whether shac was run with --no-untracked.
 	ignoreUntracked bool
+	// diffBase is the --diff-base revision override, if set.
+	diffBase string
 	// files lists the positional file or directory arguments passed to shac.
 	files      []string
 	entryPoint string
