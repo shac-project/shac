@@ -1357,7 +1357,7 @@ func TestRun_PassthroughEnv(t *testing.T) {
 		Vars:       map[string]string{"VAR_PREFIX": varPrefix},
 	}
 
-	const filesystemSandboxed = runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")
+	const linuxSandboxed = runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")
 
 	wantLines := []string{
 		"[//ctx-os-exec-passthrough_env.star:25] non-file env var: this is not a file",
@@ -1365,9 +1365,13 @@ func TestRun_PassthroughEnv(t *testing.T) {
 		"writeable dir env var: " + env[writeableDirVarname],
 		"able to write to writeable dir",
 	}
-	if filesystemSandboxed {
+	if linuxSandboxed {
 		wantLines = append(wantLines, fmt.Sprintf(
 			"error writing to read-only dir: open %s: read-only file system",
+			filepath.Join(env[readOnlyDirVarname], "foo.txt")))
+	} else if runtime.GOOS == "darwin" {
+		wantLines = append(wantLines, fmt.Sprintf(
+			"error writing to read-only dir: open %s: operation not permitted",
 			filepath.Join(env[readOnlyDirVarname], "foo.txt")))
 	} else {
 		wantLines = append(wantLines, "able to write to read-only dir")
@@ -4481,13 +4485,14 @@ func TestTestDataPrint(t *testing.T) {
 }
 
 func TestRun_FilesystemSandbox(t *testing.T) {
-	if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
-		t.Skip("sandboxing is only supported on linux-{arm64,amd64}")
+	if runtime.GOOS != "darwin" &&
+		!(runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")) {
+		t.Skip("sandboxing is only supported on darwin and linux-{arm64,amd64}")
 	}
 	t.Parallel()
 
 	// This file should appear to be nonexistent to commands run within the
-	// sandbox.
+	// sandbox on Linux.
 	fileOutsideRoot := filepath.Join(t.TempDir(), "foo.txt")
 	if err := os.WriteFile(fileOutsideRoot, []byte("foo"), 0o600); err != nil {
 		t.Fatal(err)
@@ -4495,15 +4500,15 @@ func TestRun_FilesystemSandbox(t *testing.T) {
 
 	root := t.TempDir()
 
-	writeFile(t, root, "sandbox_read.sh", ""+
-		"#!/bin/sh\n"+
-		"set -e\n"+
-		"cat \""+fileOutsideRoot+"\"\n")
-	if err := os.Chmod(filepath.Join(root, "sandbox_read.sh"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	copyFile(t, root, filepath.Join("testdata", "sandbox_write.sh"))
+	func() {
+		execsupport.Mu.Lock()
+		defer execsupport.Mu.Unlock()
+		writeFileBytes(t, root, "sandbox_read.sh", []byte(""+
+			"#!/bin/sh\n"+
+			"set -e\n"+
+			"cat \""+fileOutsideRoot+"\"\n"), 0o700)
+		copyFile(t, root, filepath.Join("testdata", "sandbox_write.sh"))
+	}()
 	copyFile(t,
 		root,
 		filepath.Join("testdata", "ctx-os-exec-filesystem_sandbox.star"))
@@ -4513,6 +4518,12 @@ func TestRun_FilesystemSandbox(t *testing.T) {
 		"\n" +
 		"[//ctx-os-exec-filesystem_sandbox.star:21] sandbox_write.sh retcode: 1\n" +
 		"[//ctx-os-exec-filesystem_sandbox.star:22] touch: cannot touch 'file.txt': Read-only file system\n\n"
+	if runtime.GOOS == "darwin" {
+		want = "[//ctx-os-exec-filesystem_sandbox.star:17] sandbox_read.sh retcode: 0\n" +
+			"[//ctx-os-exec-filesystem_sandbox.star:18] \n" +
+			"[//ctx-os-exec-filesystem_sandbox.star:21] sandbox_write.sh retcode: 1\n" +
+			"[//ctx-os-exec-filesystem_sandbox.star:22] touch: file.txt: Operation not permitted\n\n"
+	}
 	testStarlarkPrint(t, root, "ctx-os-exec-filesystem_sandbox.star", false, false, want)
 }
 

@@ -427,8 +427,9 @@ Fields:
 
 Runs a command as a subprocess.
 
-Subprocesses are denied network access by default on Linux. Use
-`allow_network = True` to grant the subprocess network access.
+Subprocesses are sandboxed on Linux and macOS: network access and writes to
+the checkout are denied by default. Use `allow_network = True` to grant the
+subprocess network access.
 
 ### Example
 

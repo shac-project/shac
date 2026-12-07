@@ -229,10 +229,10 @@ codes as "okay", i.e. they shouldn't cause the check to fail.
 Note that we are now setting the `replacements` argument to
 `ctx.emit.finding()`, which lets us run `shac fmt` to automatically apply fixes
 for findings from checks marked as `formatter = True`. Subprocesses run by shac
-checks are sandboxed (on Linux) and not allowed to write to the source tree.
-Therefore, any fixes can only be declared by calling `ctx.emit.finding()`, and
-shac will apply the fixes (as long as `replacements` has only one element) after
-all checks have completed.
+checks are sandboxed (on Linux and macOS) and not allowed to write to the source
+tree. Therefore, any fixes can only be declared by calling `ctx.emit.finding()`,
+and shac will apply the fixes (as long as `replacements` has only one element)
+after all checks have completed.
 
 Now we can run `shac check` to make sure it catches Black-incompliant Python
 code:
@@ -331,7 +331,7 @@ Planned features/changes, in descending order by priority:
       mounts that can optionally be passed through to the sandbox
   - [x] Passed-through environment variables statically declared in
      shac.textproto
-- [ ] Filesystem sandboxing on MacOS
+- [x] Filesystem write sandboxing on macOS
 - [ ] Windows sandboxing
 - [x] Testing framework for checks
 

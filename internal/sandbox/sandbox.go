@@ -160,22 +160,7 @@ func (s nsjailSandbox) Command(ctx context.Context, config *Config) *exec.Cmd {
 	// than its children, and the outermost mount containing a symlink target
 	// has no ancestor mounts, while an overlaid symlink is only visible (and
 	// thus only followed) if it has at least one.
-	ancestorCount := make(map[string]int, len(config.Mounts))
-	for _, m := range config.Mounts {
-		dest := m.dest()
-		for _, other := range config.Mounts {
-			otherDest := other.dest()
-			if otherDest != dest && (otherDest == "/" || strings.HasPrefix(dest, otherDest+"/")) {
-				ancestorCount[dest]++
-			}
-		}
-	}
-	slices.SortFunc(config.Mounts, func(a, b Mount) int {
-		return cmp.Or(
-			cmp.Compare(ancestorCount[a.dest()], ancestorCount[b.dest()]),
-			cmp.Compare(a.dest(), b.dest()),
-		)
-	})
+	sortMountsByAncestorCount(config.Mounts)
 	for _, mnt := range config.Mounts {
 		flag := "--bindmount_ro"
 		if mnt.Writable {
@@ -198,16 +183,112 @@ func (s nsjailSandbox) Command(ctx context.Context, config *Config) *exec.Cmd {
 	return exec.CommandContext(ctx, s.nsjailPath, args...)
 }
 
+// sortMountsByAncestorCount orders mounts from shallowest to deepest so parent
+// mounts precede child overrides.
+func sortMountsByAncestorCount(mounts []Mount) {
+	ancestorCount := make(map[string]int, len(mounts))
+	for _, m := range mounts {
+		dest := m.dest()
+		for _, other := range mounts {
+			otherDest := other.dest()
+			if otherDest != dest && (otherDest == "/" || strings.HasPrefix(dest, otherDest+"/")) {
+				ancestorCount[dest]++
+			}
+		}
+	}
+	slices.SortFunc(mounts, func(a, b Mount) int {
+		return cmp.Or(
+			cmp.Compare(ancestorCount[a.dest()], ancestorCount[b.dest()]),
+			cmp.Compare(a.dest(), b.dest()),
+		)
+	})
+}
+
+var sbplEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
+func quoteSBPL(s string) string {
+	return `"` + sbplEscaper.Replace(s) + `"`
+}
+
+// evalSymlinksBestEffort resolves symlinks along p, including when leaf path
+// components do not yet exist on disk.
+func evalSymlinksBestEffort(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := p
+	for {
+		cur = strings.TrimRight(cur, `/\`)
+		i := strings.LastIndexAny(cur, `/\`)
+		if i < 0 {
+			return filepath.Clean(p)
+		}
+		tail = append(tail, cur[i+1:])
+		if i == 0 {
+			cur = "/"
+		} else {
+			cur = cur[:i]
+		}
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			slices.Reverse(tail)
+			parts := append([]string{filepath.Clean(resolved)}, tail...)
+			return filepath.Join(parts...)
+		}
+	}
+}
+
 // macSandbox provides a sandbox specific to macOS using the preinstalled
 // sandbox-exec tool.
 //
-// It only supports network access restrictions.
+// It restricts network access and filesystem writes. Filesystem reads outside
+// configured mounts are still allowed because macOS system shims (such as
+// /usr/bin/git via xcrun) dynamically open developer toolchains outside $PATH.
 type macSandbox struct{}
 
 func (s macSandbox) Command(ctx context.Context, config *Config) *exec.Cmd {
 	profile := []string{
 		"(version 1)",
 		"(allow default)",
+		"(deny file-write*)",
+		"(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\"))",
+	}
+
+	idxByPath := make(map[string]int, len(config.Mounts))
+	mounts := make([]Mount, 0, len(config.Mounts))
+	for _, m := range config.Mounts {
+		if !filepath.IsAbs(m.Path) {
+			continue
+		}
+		if m.Dest != "" && m.Dest != m.Path {
+			panic(fmt.Sprintf("macSandbox does not support remapping mount %q to %q", m.Path, m.Dest))
+		}
+		resolved := evalSymlinksBestEffort(m.Path)
+		if idx, ok := idxByPath[resolved]; ok {
+			mounts[idx].Writable = mounts[idx].Writable || m.Writable
+			continue
+		}
+		idxByPath[resolved] = len(mounts)
+		mounts = append(mounts, Mount{
+			Path:     resolved,
+			Writable: m.Writable,
+		})
+	}
+	sortMountsByAncestorCount(mounts)
+
+	var writablePaths []string
+	for _, m := range mounts {
+		if m.Writable {
+			profile = append(profile, fmt.Sprintf("(allow file-write* (subpath %s))", quoteSBPL(m.Path)))
+			writablePaths = append(writablePaths, m.Path)
+			continue
+		}
+		for _, wp := range writablePaths {
+			if wp == "/" || strings.HasPrefix(m.Path, wp+"/") {
+				profile = append(profile, fmt.Sprintf("(deny file-write* (subpath %s))", quoteSBPL(m.Path)))
+				break
+			}
+		}
 	}
 
 	if !config.AllowNetwork {
@@ -221,10 +302,6 @@ func (s macSandbox) Command(ctx context.Context, config *Config) *exec.Cmd {
 	for k, v := range config.Env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
-
-	// config.Mounts intentionally ignored.
-	// TODO(olivernewman): Also restrict filesystem access, note that it may not
-	// be possible to mount a file at a different path.
 
 	return cmd
 }
