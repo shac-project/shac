@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"go.fuchsia.dev/shac-project/shac/internal/execsupport"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/testing/protocmp"
 )
@@ -1451,6 +1452,200 @@ func TestIsSkippedPATHMount(t *testing.T) {
 				t.Fatalf("isSkippedPATHMount(%q, %q) = %v, want %v", tc.path, tc.home, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRun_Exec_EnvPrefixes(t *testing.T) {
+	t.Parallel()
+
+	writeTool := func(t *testing.T, dir, name string, unixLines, winLines []string) {
+		t.Helper()
+		file := name
+		content := "#!/bin/sh\n" + strings.Join(unixLines, "\n") + "\n"
+		if runtime.GOOS == "windows" {
+			file = name + ".bat"
+			content = "@echo off\r\n" + strings.Join(winLines, "\r\n") + "\r\n"
+		}
+		execsupport.Mu.Lock()
+		defer execsupport.Mu.Unlock()
+		writeFileBytes(t, dir, file, []byte(content), 0o700)
+	}
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		mkdirAll(t, filepath.Join(root, "sub"))
+		toolDir1 := filepath.Join(root, "tools1")
+		toolDir2 := filepath.Join(root, "tools2")
+
+		writeTool(t, toolDir1, "mytool",
+			[]string{`echo "from-dir1"`, `echo "FOO=$FOO"`, `echo "BAR=$BAR"`},
+			[]string{`echo from-dir1`, `echo FOO=%FOO%`, `echo BAR=%BAR%`},
+		)
+		writeTool(t, toolDir2, "mytool",
+			[]string{`echo "from-dir2"`},
+			[]string{`echo from-dir2`},
+		)
+		writeTool(t, filepath.Join(root, "repo_tools"), "repotool",
+			[]string{`echo "from-repo"`},
+			[]string{`echo from-repo`},
+		)
+		writeTool(t, filepath.Join(root, "repo_tools"), "writetemp",
+			[]string{`echo ok > "$1/out.txt"`},
+			[]string{`echo ok > "%~1\out.txt"`},
+		)
+
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			fmt.Sprintf("    res = ctx.os.exec([\"mytool\"], env = {\"FOO\": \"base\"}, env_prefixes = {\"PATH\": [%q, %q, \"\"], \"FOO\": [\"p1\", \"p2\"], \"BAR\": [\"only1\", \"only2\"]}).wait()", toolDir1, toolDir2),
+			"    print(res.stdout.strip())",
+			"    res2 = ctx.os.exec([\"repotool\"], cwd = \"sub\", env_prefixes = {\"PATH\": [\"repo_tools\"]}).wait()",
+			"    print(res2.stdout.strip())",
+			"    td = ctx.io.tempdir()",
+			"    ctx.os.exec([\"writetemp\", td], env_prefixes = {\"PATH\": [\"repo_tools\", td]}).wait()",
+			"    ctx.os.exec([\"repo_tools/repotool\" + (\".bat\" if ctx.platform.os == \"windows\" else \"\")], env_prefixes = None).wait()",
+			"shac.register_check(cb)",
+		)
+
+		sep := string(os.PathListSeparator)
+		lineEnd := "\n"
+		if runtime.GOOS == "windows" {
+			lineEnd = "\r\n"
+		}
+		want := "[//shac.star:3] from-dir1" + lineEnd +
+			"FOO=p1" + sep + "p2" + sep + "base" + lineEnd +
+			"BAR=only1" + sep + "only2\n" +
+			"[//shac.star:5] from-repo\n"
+		testStarlarkPrint(t, root, "shac.star", false, false, want)
+	})
+
+	t.Run("unmounted host PATH not exposed on linux", func(t *testing.T) {
+		if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
+			t.Skip("filesystem read sandboxing is only supported on linux-{arm64,amd64}")
+		}
+		t.Parallel()
+		root := t.TempDir()
+		outsideDir := t.TempDir()
+		probe := filepath.Join(outsideDir, "probe.txt")
+		if err := os.WriteFile(probe, []byte("secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeTool(t, filepath.Join(root, "repo_tools"), "checkprobe",
+			[]string{`if [ -e "$1" ]; then echo EXPOSED >&2; exit 1; fi`, `echo HIDDEN`},
+			nil,
+		)
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			fmt.Sprintf("    res = ctx.os.exec([\"checkprobe\", %q], env_prefixes = {\"PATH\": [\"repo_tools\", %q]}).wait()", probe, outsideDir),
+			"    print(res.stdout.strip())",
+			"shac.register_check(cb)",
+		)
+		testStarlarkPrint(t, root, "shac.star", false, false, "[//shac.star:3] HIDDEN\n")
+	})
+
+	errCases := []struct {
+		name    string
+		expr    string
+		wantErr string
+	}{
+		{
+			name:    "bad type",
+			expr:    `env_prefixes = ["not", "dict"]`,
+			wantErr: `ctx.os.exec: for parameter "env_prefixes": got list, want dict`,
+		},
+		{
+			name:    "bad key",
+			expr:    `env_prefixes = {1: ["a"]}`,
+			wantErr: `ctx.os.exec: "env_prefixes" key is not a string: 1`,
+		},
+		{
+			name:    "bad value not sequence",
+			expr:    `env_prefixes = {"FOO": "bar"}`,
+			wantErr: `ctx.os.exec: "env_prefixes" value is not a sequence of strings: "bar"`,
+		},
+		{
+			name:    "bad value element",
+			expr:    `env_prefixes = {"FOO": ["a", 1]}`,
+			wantErr: `ctx.os.exec: "env_prefixes" value is not a sequence of strings: ["a", 1]`,
+		},
+		{
+			name:    "escaping relative PATH",
+			expr:    `env_prefixes = {"PATH": ["../escape"]}`,
+			wantErr: `ctx.os.exec: invalid "env_prefixes" PATH element "../escape": cannot escape root`,
+		},
+		{
+			name:    "PATH element contains separator",
+			expr:    fmt.Sprintf(`env_prefixes = {"PATH": [%q]}`, "repo_tools"+string(os.PathListSeparator)+"/etc"),
+			wantErr: fmt.Sprintf(`ctx.os.exec: invalid "env_prefixes" PATH element %q: must not contain %q`, "repo_tools"+string(os.PathListSeparator)+"/etc", string(os.PathListSeparator)),
+		},
+		{
+			name:    "override PATH in env",
+			expr:    `env = {"PATH": "/foo"}`,
+			wantErr: `ctx.os.exec: $PATH cannot be overridden in "env", use "env_prefixes" instead`,
+		},
+	}
+	errCmd := "true"
+	if runtime.GOOS == "windows" {
+		errCmd = "rundll32.exe"
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			writeFile(t, root, "shac.star",
+				"def cb(ctx):",
+				"    ctx.os.exec([\""+errCmd+"\"], "+tc.expr+").wait()",
+				"shac.register_check(cb)",
+			)
+			r := reportPrint{t: t}
+			err := Run(t.Context(), &Options{Report: &r, Dir: root, EntryPoint: "shac.star"})
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got error %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLookPath(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	pathDir := filepath.Join(base, "bin")
+	subDir := filepath.Join(pathDir, "sub")
+	mkdirAll(t, subDir)
+
+	ext := ""
+	content := []byte("#!/bin/sh\nexit 0\n")
+	if runtime.GOOS == "windows" {
+		ext = ".bat"
+		content = []byte("@echo off\r\n")
+	}
+	func() {
+		execsupport.Mu.Lock()
+		defer execsupport.Mu.Unlock()
+		writeFileBytes(t, pathDir, "mytool"+ext, content, 0o700)
+		writeFileBytes(t, subDir, "nested"+ext, content, 0o700)
+		writeFileBytes(t, base, "parent"+ext, content, 0o700)
+	}()
+
+	got, err := lookPath("mytool", pathDir)
+	if err != nil {
+		t.Fatalf("lookPath(\"mytool\") unexpected error: %v", err)
+	}
+	if want := filepath.Join(pathDir, "mytool"+ext); got != want {
+		t.Errorf("lookPath(\"mytool\") = %q, want %q", got, want)
+	}
+
+	reject := []string{"", "sub/nested", "../parent"}
+	if runtime.GOOS == "windows" {
+		reject = append(reject, `sub\nested`, `..\parent`, `C:mytool`)
+	}
+	for _, name := range reject {
+		if resolved, errLook := lookPath(name, pathDir); errLook == nil {
+			t.Errorf("lookPath(%q) = %q, want error", name, resolved)
+		}
 	}
 }
 

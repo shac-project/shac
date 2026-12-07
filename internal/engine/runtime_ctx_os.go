@@ -183,6 +183,7 @@ func ctxOsExec(ctx context.Context, s *shacState, name string, args starlark.Tup
 	var argraiseOnFailure starlark.Bool = true
 	var argallowNetwork starlark.Bool
 	var argokRetcodes starlark.Value = starlark.None
+	var argenvPrefixes = starlark.NewDict(0)
 	if err := starlark.UnpackArgs(name, args, kwargs,
 		"cmd", &argcmd,
 		"cwd?", &argcwd,
@@ -191,6 +192,7 @@ func ctxOsExec(ctx context.Context, s *shacState, name string, args starlark.Tup
 		"allow_network?", &argallowNetwork,
 		"ok_retcodes?", &argokRetcodes,
 		"raise_on_failure?", &argraiseOnFailure,
+		"env_prefixes??", &argenvPrefixes,
 	); err != nil {
 		return nil, err
 	}
@@ -270,18 +272,58 @@ func ctxOsExec(ctx context.Context, s *shacState, name string, args starlark.Tup
 		if !ok {
 			return nil, fmt.Errorf("\"env\" key is not a string: %s", item[0])
 		}
-		// TODO(olivernewman): This is unnecessarily strict - commands should
-		// not set $PATH in `env`, but we should allow prepending to $PATH with
-		// `env_prefixes`, and add an option to not inherit the value of $PATH
+		// TODO(olivernewman): Add an option to not inherit the value of $PATH
 		// if better hermeticity is desired.
 		if k == "PATH" {
-			return nil, fmt.Errorf("$PATH cannot be overridden")
+			return nil, fmt.Errorf("$PATH cannot be overridden in \"env\", use \"env_prefixes\" instead")
 		}
 		v, ok := item[1].(starlark.String)
 		if !ok {
 			return nil, fmt.Errorf("\"env\" value is not a string: %s", item[1])
 		}
 		env[string(k)] = string(v)
+	}
+
+	inheritedPATH := env["PATH"]
+	for _, item := range argenvPrefixes.Items() {
+		k, ok := item[0].(starlark.String)
+		if !ok {
+			return nil, fmt.Errorf("\"env_prefixes\" key is not a string: %s", item[0])
+		}
+		seq, ok := item[1].(starlark.Sequence)
+		var vals []string
+		if ok {
+			vals = sequenceToStrings(seq)
+		}
+		if !ok || vals == nil {
+			return nil, fmt.Errorf("\"env_prefixes\" value is not a sequence of strings: %s", item[1])
+		}
+		var nonEmpty []string
+		for _, v := range vals {
+			if v == "" {
+				continue
+			}
+			if k == "PATH" {
+				if strings.ContainsRune(v, os.PathListSeparator) {
+					return nil, fmt.Errorf("invalid \"env_prefixes\" PATH element %q: must not contain %q", v, string(os.PathListSeparator))
+				}
+				resolved, errResolve := resolveFilepath(s, v)
+				if errResolve != nil {
+					return nil, fmt.Errorf("invalid \"env_prefixes\" PATH element %q: %w", v, errResolve)
+				}
+				v = filepath.FromSlash(resolved)
+			}
+			nonEmpty = append(nonEmpty, v)
+		}
+		if len(nonEmpty) == 0 {
+			continue
+		}
+		joined := strings.Join(nonEmpty, string(os.PathListSeparator))
+		if cur := env[string(k)]; cur != "" {
+			env[string(k)] = joined + string(os.PathListSeparator) + cur
+		} else {
+			env[string(k)] = joined
+		}
 	}
 
 	var stdin io.Reader
@@ -338,14 +380,16 @@ func ctxOsExec(ctx context.Context, s *shacState, name string, args starlark.Tup
 		absPath := filepath.Join(s.root, s.subdir, fullCmd[0])
 		if _, err = os.Stat(absPath); err != nil {
 			// exec.LookPath() doesn't do $PATH-based lookup for paths
-			// containing slashes, so no point in trying it if the file doesn't
-			// exist.
-			if !errors.Is(err, os.ErrNotExist) || strings.Contains(fullCmd[0], "/") {
+			// containing slashes (or volume/backslash separators on
+			// Windows), so no point in trying it if the file doesn't exist.
+			if !errors.Is(err, os.ErrNotExist) ||
+				strings.Contains(fullCmd[0], "/") ||
+				(runtime.GOOS == "windows" && strings.ContainsAny(fullCmd[0], `:\`)) {
 				return nil, err
 			}
 			// If the path doesn't exist in the root, fall back to a $PATH
-			// lookup.
-			absPath, err = exec.LookPath(fullCmd[0])
+			// lookup against the subprocess's effective $PATH.
+			absPath, err = lookPath(fullCmd[0], env["PATH"])
 			if err != nil {
 				return nil, err
 			}
@@ -412,11 +456,13 @@ func ctxOsExec(ctx context.Context, s *shacState, name string, args starlark.Tup
 			config.Mounts = append(config.Mounts, sandbox.Mount{Path: runtime.GOROOT()})
 		}
 
-		// Mount all directories listed in $PATH, skipping broad root,
-		// configuration, prefix, and home directories that should not be
-		// exposed wholesale in the sandbox.
+		// Mount all directories listed in the inherited host $PATH, skipping
+		// broad root, configuration, prefix, and home directories that should
+		// not be exposed wholesale in the sandbox. User-supplied env_prefixes
+		// entries are intentionally not mounted here so checks cannot mount
+		// arbitrary host directories.
 		homeDir := os.Getenv("HOME")
-		for p := range strings.SplitSeq(env["PATH"], string(os.PathListSeparator)) {
+		for p := range strings.SplitSeq(inheritedPATH, string(os.PathListSeparator)) {
 			// $PATH may contain invalid elements. Filter them out.
 			if !filepath.IsAbs(p) {
 				// Relative paths in $PATH are not allowed.
@@ -513,4 +559,23 @@ func sequenceToInts(s starlark.Sequence) []int {
 		out = append(out, int(i64))
 	}
 	return out
+}
+
+// lookPath searches for an executable named file in the directories listed in
+// pathEnv, skipping non-absolute entries for consistency with sandbox mounting.
+func lookPath(file, pathEnv string) (string, error) {
+	if file == "" ||
+		strings.Contains(file, "/") ||
+		(runtime.GOOS == "windows" && strings.ContainsAny(file, `:\`)) {
+		return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		if resolved, err := exec.LookPath(filepath.Join(dir, file)); err == nil {
+			return resolved, nil
+		}
+	}
+	return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
 }

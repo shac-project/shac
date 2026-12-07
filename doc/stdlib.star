@@ -399,7 +399,8 @@ def _ctx_os_exec(
         stdin = None,
         allow_network = False,
         ok_retcodes = None,
-        raise_on_failure = True):
+        raise_on_failure = True,
+        env_prefixes = None):
     """Runs a command as a subprocess.
 
     Subprocesses are denied network access by default on Linux. Use
@@ -429,11 +430,16 @@ def _ctx_os_exec(
       shac.register_check(cb)
       ```
 
-      Use `env` to pass environment variables:
+      Use `env` to pass environment variables, and `env_prefixes` to prepend
+      entries to path-list variables such as `PATH`:
 
       ```python
       def cb(ctx):
-          ctx.os.exec(["foo"], env = {"FOO_CONFIG": "foo.config"}).wait()
+          ctx.os.exec(
+              ["foo"],
+              env = {"FOO_CONFIG": "foo.config"},
+              env_prefixes = {"PATH": [ctx.scm.root + "/prebuilt/bin"]},
+          ).wait()
 
       shac.register_check(cb)
       ```
@@ -443,7 +449,8 @@ def _ctx_os_exec(
       cwd: (optional) Relative path to cwd for the subprocess. Defaults to the
         directory containing shac.star.
       env: (optional) Dictionary of environment variables to set for the
-        subprocess.
+        subprocess. `PATH` cannot be overridden via `env`; use `env_prefixes`
+        instead.
       stdin: (optional) str or bytes to pass to the subprocess as standard input.
       allow_network: (optional) Allow network access. Defaults to false.
       ok_retcodes: (optional) List of exit codes that should be considered
@@ -452,6 +459,11 @@ def _ctx_os_exec(
       raise_on_failure: (optional) Whether the running check should automatically
         fail if the subcommand returns a non-zero exit code. Defaults to true.
         Cannot be false if ok_retcodes is also set.
+      env_prefixes: (optional) Dictionary mapping environment variable names to
+        sequences of strings to prepend to the variable, separated by the
+        platform path list separator (`:` on Unix, `;` on Windows). Relative
+        entries in `PATH` are resolved against the directory containing
+        shac.star.
 
     Returns:
       A subprocess object with a wait() method. wait() returns a
