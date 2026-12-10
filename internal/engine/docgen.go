@@ -103,7 +103,6 @@ func genDoc(tmpdir, src, content string, isStdlib bool) (string, error) {
 		}
 	}
 	// Load packages to get the exported symbols.
-	pkgMgr := NewPackageManager(tmpdir)
 	var packages map[string]fs.FS
 	root := filepath.Dir(src)
 	if !isStdlib {
@@ -116,7 +115,7 @@ func genDoc(tmpdir, src, content string, isStdlib bool) (string, error) {
 			if err = doc.Validate(); err != nil {
 				return "", err
 			}
-			if packages, err = pkgMgr.RetrievePackages(context.Background(), root, &doc); err != nil {
+			if packages, err = retrievePackagesForRoot(context.Background(), root, "", tmpdir, &doc); err != nil {
 				return "", err
 			}
 		} else if !errors.Is(err, fs.ErrNotExist) {

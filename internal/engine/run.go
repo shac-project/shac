@@ -410,6 +410,9 @@ type Options struct {
 	// config is the configuration file. Defaults to shac.textproto. Only used in
 	// unit tests.
 	config string
+	// cacheDir overrides the persistent directory used to cache remote Starlark
+	// package dependencies. Only used in unit tests.
+	cacheDir string
 	// checkStarted is called with the name of each check before it runs. Only
 	// used in unit tests.
 	checkStarted func(name string)
@@ -603,8 +606,7 @@ func runInner(ctx context.Context, o *Options, tmpdir string) error {
 	// Always cache the SCM to avoid recomputing the same values multiple times.
 	scm = &cachingSCM{scm: scm}
 
-	pkgMgr := NewPackageManager(tmpdir)
-	packages, err := pkgMgr.RetrievePackages(ctx, root, &doc)
+	packages, err := retrievePackagesForRoot(ctx, root, o.cacheDir, tmpdir, &doc)
 	if err != nil {
 		return err
 	}

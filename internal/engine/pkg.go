@@ -18,81 +18,100 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 
-	"golang.org/x/mod/module"
-	"golang.org/x/mod/sumdb/dirhash"
+	"go.fuchsia.dev/shac-project/shac/internal/execsupport"
 	"golang.org/x/sync/errgroup"
 )
 
-// FSToDigest hash the content of a directory tree and return the hash.
-//
-// Use a similar hashing mechanism than Go Modules. See implementation at
-// https://github.com/golang/mod/blob/v0.10.0/sumdb/dirhash/hash.go or a
-// more recent version.
-//
-// The directories at root starting with a dot "." are ignored. This includes
-// .git, .github, .vscode, etc. As such the digest may differ a bit from Go.
-// This may be revisited.
-func FSToDigest(f fs.FS, prefix string) (string, error) {
-	if prefix == "" {
-		return "", errors.New("prefix is required")
-	}
-	var files []string
-	err := fs.WalkDir(f, ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-		} else if d.IsDir() {
-			if p != "." && p[0] == '.' {
-				err = fs.SkipDir
-			}
-		} else {
-			// It's not strictly speaking a real path.
-			files = append(files, prefix+"/"+strings.ReplaceAll(p, "\\", "/"))
-		}
-		return err
-	})
+func ensureCacheDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
-	l := len(prefix) + 1
-	return dirhash.Hash1(files, func(name string) (io.ReadCloser, error) {
-		f, err := f.Open(name[l:])
-		if err != nil {
-			return nil, fmt.Errorf("couldn't open %s (prefix: %s): %w", name, prefix, err)
-		}
-		return f, nil
-	})
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return "", err
+	}
+	return abs, nil
 }
 
-// NewPackageManager returns an initialized PackageManager.
-func NewPackageManager(tmp string) *PackageManager {
-	return &PackageManager{
-		root: tmp,
+// resolvePkgCacheDir returns the package cache directory. Explicit overrides
+// (override or $SHAC_CACHE_DIR) fail fast if they cannot be created; only the
+// default os.UserCacheDir() lookup falls back to fallback when unavailable.
+func resolvePkgCacheDir(override, fallback string) (string, error) {
+	if override != "" {
+		abs, err := ensureCacheDir(override)
+		if err != nil {
+			return "", fmt.Errorf("cache dir %q: %w", override, err)
+		}
+		return abs, nil
+	}
+	if env := os.Getenv("SHAC_CACHE_DIR"); env != "" {
+		abs, err := ensureCacheDir(filepath.Join(env, "pkgs"))
+		if err != nil {
+			return "", fmt.Errorf("SHAC_CACHE_DIR %q: %w", env, err)
+		}
+		return abs, nil
+	}
+	if userCache, err := os.UserCacheDir(); err == nil {
+		if dir, err := ensureCacheDir(filepath.Join(userCache, "shac", "pkgs")); err == nil {
+			return dir, nil
+		}
+	}
+	return fallback, nil
+}
+
+func (doc *Document) allDependencies() []*Dependency {
+	if doc.Requirements == nil {
+		return nil
+	}
+	deps := make([]*Dependency, 0, len(doc.Requirements.Direct)+len(doc.Requirements.Indirect))
+	deps = append(deps, doc.Requirements.Direct...)
+	deps = append(deps, doc.Requirements.Indirect...)
+	return deps
+}
+
+func retrievePackagesForRoot(ctx context.Context, root, cacheDir, tmpdir string, doc *Document) (map[string]fs.FS, error) {
+	if len(doc.allDependencies()) == 0 {
+		return map[string]fs.FS{"__main__": os.DirFS(root)}, nil
+	}
+	pkgCache := tmpdir
+	if doc.VendorPath == "" {
+		var err error
+		pkgCache, err = resolvePkgCacheDir(cacheDir, tmpdir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return newPackageManager(pkgCache).retrievePackages(ctx, root, doc)
+}
+
+func newPackageManager(cacheRoot string) *packageManager {
+	return &packageManager{
+		root: cacheRoot,
 		// Overridden in unit testing.
 		gitCommand:     gitReal,
 		pkgConcurrency: 8,
 	}
 }
 
-// PackageManager manages dependencies, both fetching and verifying the hashes.
-type PackageManager struct {
-	// root is the location where dependencies are fetched.
-	//
-	// It is valid for this path to be a scratch space.
+// packageManager manages Starlark package dependencies, fetching remote
+// repositories pinned by commit SHA into a persistent cache.
+type packageManager struct {
+	// root is the directory where remote dependencies are cached.
 	root           string
-	gitCommand     func(ctx context.Context, d string, args ...string) error
+	gitCommand     func(ctx context.Context, d string, args ...string) (string, error)
 	pkgConcurrency int
 }
 
-// RetrievePackages retrieve all the packages in parallel, up to 8 threads.
-func (p *PackageManager) RetrievePackages(ctx context.Context, root string, doc *Document) (map[string]fs.FS, error) {
+// retrievePackages retrieves all packages declared in doc in parallel, up to
+// pkgConcurrency threads.
+func (p *packageManager) retrievePackages(ctx context.Context, root string, doc *Document) (map[string]fs.FS, error) {
 	if !filepath.IsAbs(p.root) {
 		return nil, fmt.Errorf("path %s is not absolute", p.root)
 	}
@@ -107,30 +126,26 @@ func (p *PackageManager) RetrievePackages(ctx context.Context, root string, doc 
 	}
 	mu := sync.Mutex{}
 	packages := map[string]fs.FS{"__main__": os.DirFS(root)}
-	var depslists [][]*Dependency
-	if doc.Requirements != nil {
-		depslists = [][]*Dependency{doc.Requirements.Direct, doc.Requirements.Indirect}
+	deps := doc.allDependencies()
+	if len(deps) == 0 {
+		return packages, nil
 	}
 
 	if doc.VendorPath != "" {
-		// Use the vendored versions.
-		vendorRoot := filepath.Join(root, doc.VendorPath)
-		for _, deps := range depslists {
-			// Do it serially for now, decided if parallelism helps performance later.
-			for _, d := range deps {
-				// url is believed to be vetted at this point.
-				dir := filepath.Join(vendorRoot, d.Url)
-				if err := isDir(dir); err != nil {
-					return packages, fmt.Errorf("vendored %w", err)
-				}
-				f, err := p.verifyDir(dir, d.Url, d.Version, doc.Sum.Digest(d.Url, d.Version))
-				if err != nil {
-					return packages, fmt.Errorf("%s couldn't be fetched: %w", d.Url, err)
-				}
-				packages[d.Url] = f
-				if d.Alias != "" {
-					packages[d.Alias] = f
-				}
+		vendorRoot := filepath.Join(root, filepath.FromSlash(doc.VendorPath))
+		for _, d := range deps {
+			dir := filepath.Join(vendorRoot, filepath.FromSlash(d.Url))
+			rel, err := filepath.Rel(vendorRoot, dir)
+			if err != nil || !filepath.IsLocal(rel) {
+				return nil, fmt.Errorf("vendored path for %s escapes vendor_path", d.Url)
+			}
+			if err := isDir(dir); err != nil {
+				return nil, fmt.Errorf("vendored %w", err)
+			}
+			f := os.DirFS(dir)
+			packages[d.Url] = f
+			if d.Alias != "" {
+				packages[d.Alias] = f
 			}
 		}
 		return packages, nil
@@ -138,101 +153,211 @@ func (p *PackageManager) RetrievePackages(ctx context.Context, root string, doc 
 
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(p.pkgConcurrency)
-	for _, deps := range depslists {
-		for _, d := range deps {
-			eg.Go(func() error {
-				f, err := p.ensureGitPkg(ctx, d.Url, d.Version, doc.Sum.Digest(d.Url, d.Version))
-				if err != nil {
-					return fmt.Errorf("%s couldn't be fetched: %w", d.Url, err)
-				}
-				mu.Lock()
-				packages[d.Url] = f
-				if d.Alias != "" {
-					packages[d.Alias] = f
-				}
-				mu.Unlock()
-				return nil
-			})
-		}
+	for _, d := range deps {
+		eg.Go(func() error {
+			f, err := p.ensureGitPkg(ctx, d.Url, d.Version)
+			if err != nil {
+				return fmt.Errorf("%s couldn't be fetched: %w", d.Url, err)
+			}
+			mu.Lock()
+			packages[d.Url] = f
+			if d.Alias != "" {
+				packages[d.Alias] = f
+			}
+			mu.Unlock()
+			return nil
+		})
 	}
-	err := eg.Wait()
-	return packages, err
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+	return packages, nil
 }
 
-// ensureGitPkg returns a fs.FS for the dependency, assuming a git remote.
-//
-// It is invalid to retrieve the same dependency at multiple versions during a
-// single session.
-func (p *PackageManager) ensureGitPkg(ctx context.Context, url, version string, digest string) (fs.FS, error) {
+// pkgCacheDir returns the cache directory for a package at a specific
+// (url, commitSHA). Because commit SHAs are immutable, published cache entries
+// are never overwritten or deleted while other processes may be reading them.
+func (p *packageManager) pkgCacheDir(url, version string) (string, error) {
+	if err := validateVersion(version); err != nil {
+		return "", err
+	}
+	depdir := filepath.Join(p.root, filepath.FromSlash(url), version)
+	rel, err := filepath.Rel(p.root, depdir)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("cache path for %s escapes cache root", url)
+	}
+	return depdir, nil
+}
+
+// ensureGitPkg returns an fs.FS for the dependency at commit SHA version,
+// fetching from its git remote into the persistent cache on a miss.
+func (p *packageManager) ensureGitPkg(ctx context.Context, url, version string) (fs.FS, error) {
 	fullURL, err := cleanURL(url)
 	if err != nil {
 		return nil, err
 	}
-
-	depdir := filepath.Join(p.root, url)
-	if ok, _ := regexp.MatchString("^refs/changes/\\d{1,2}/\\d{1,11}/\\d{1,3}$", version); ok {
-		// Explicitly enable support using a pending Gerrit CL.
-		if err = p.gitCommand(ctx, depdir, "fetch", fullURL, version); err != nil {
-			return nil, err
-		}
-		version = "FETCH_HEAD"
-	} else if ok, _ := regexp.MatchString("^pull/\\d+/head$", version); ok {
-		// Explicitly enable support using a pending GitHub PR.
-		if err = p.gitCommand(ctx, depdir, "fetch", fullURL, version); err != nil {
-			return nil, err
-		}
-		version = "FETCH_HEAD"
-	} else {
-		// Use a format similar to Go modules cache.
-		v := ""
-		if v, err = module.EscapeVersion(version); err != nil {
-			return nil, err
-		}
-		depdir += "@" + v
+	depdir, err := p.pkgCacheDir(url, version)
+	if err != nil {
+		return nil, err
+	}
+	if isDir(depdir) == nil {
+		return os.DirFS(depdir), nil
 	}
 
-	parentdir := filepath.Dir(depdir)
-	if err = os.MkdirAll(parentdir, 0o700); err != nil {
+	// Stage into a sibling temp directory under the package directory so the
+	// final rename into depdir stays on the same filesystem and is atomic.
+	pkgParent := filepath.Dir(depdir)
+	if err = os.MkdirAll(pkgParent, 0o700); err != nil {
 		return nil, err
 	}
-	if err = p.gitCommand(ctx, parentdir, "clone", fullURL, filepath.Base(depdir)); err != nil {
+	stageDir, err := os.MkdirTemp(pkgParent, ".tmp-*")
+	if err != nil {
 		return nil, err
 	}
-	if err = p.gitCommand(ctx, depdir, "checkout", version); err != nil {
+	defer removeAll(stageDir)
+
+	if err = p.fetchGitInto(ctx, stageDir, fullURL, version); err != nil {
 		return nil, err
 	}
-	return p.verifyDir(depdir, url, version, digest)
+	// Drop .git before caching; the cached tree is read-only Starlark sources
+	// and is never passed to git again.
+	if err = removeAll(filepath.Join(stageDir, ".git")); err != nil {
+		return nil, fmt.Errorf("failed removing .git before caching: %w", err)
+	}
+
+	if renameErr := os.Rename(stageDir, depdir); renameErr != nil {
+		// Another process may have already published this immutable commit SHA.
+		if isDir(depdir) == nil {
+			return os.DirFS(depdir), nil
+		}
+		return nil, fmt.Errorf("failed publishing cache entry %s: %w", depdir, renameErr)
+	}
+	return os.DirFS(depdir), nil
 }
 
-// verifyDir returns a fs.FS that maps to path `d`, after having confirmed
-// that the content matches the expected digest, if set.
-func (p *PackageManager) verifyDir(d, url, version, digest string) (fs.FS, error) {
-	f := os.DirFS(d)
-	// Verify the hash.
-	if digest != "" {
-		got, err := FSToDigest(f, url+"@"+version)
-		if err != nil {
-			return nil, fmt.Errorf("hashing failed: %w", err)
+func (p *packageManager) fetchGitInto(ctx context.Context, dir, fullURL, version string) error {
+	if _, err := p.gitCommand(ctx, dir, "init"); err != nil {
+		return err
+	}
+	if _, err := p.gitCommand(ctx, dir, "fetch", "--depth=1", fullURL, version); err != nil {
+		if ctx.Err() != nil {
+			return err
 		}
-		if got != digest {
-			return nil, fmt.Errorf("mismatched digest, got %s, expected %s", got, digest)
+		// Some git servers reject fetching an arbitrary commit SHA with
+		// --depth=1; fall back to fetching all branches and tags without
+		// relying on localized stderr text.
+		if _, fallbackErr := p.gitCommand(ctx, dir, "fetch", "--tags", fullURL, "+refs/heads/*:refs/remotes/origin/*"); fallbackErr != nil {
+			return fmt.Errorf("shallow fetch failed (%w); fallback fetch failed: %w", err, fallbackErr)
 		}
 	}
-	return f, nil
-}
-
-// gitReal runs git for packages fetching.
-//
-// Unlike runtime_ctx_scm.go operations, this one doesn't skip the user's
-// configuration. The rationale is that some dependencies may require url
-// rewrite or authentication.
-func gitReal(ctx context.Context, d string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = d
-	if o, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, o)
+	if _, err := p.gitCommand(ctx, dir, "checkout", "--detach", version); err != nil {
+		return err
+	}
+	out, err := p.gitCommand(ctx, dir, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	if got := strings.TrimSpace(out); got != version {
+		return fmt.Errorf("checked out commit %q, expected %q", got, version)
 	}
 	return nil
+}
+
+// removeAll removes path, clearing read-only permissions (e.g. git packfiles
+// on Windows) if an initial os.RemoveAll fails.
+func removeAll(path string) error {
+	err := os.RemoveAll(path)
+	if err == nil {
+		return nil
+	}
+	r, openErr := os.OpenRoot(path)
+	if openErr != nil {
+		return err
+	}
+	defer r.Close()
+	_ = fs.WalkDir(r.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || p == "." {
+			return nil
+		}
+		if d.IsDir() {
+			// #nosec G302 -- directory requires execute permission to traverse and unlink entries.
+			_ = r.Chmod(p, 0o700)
+		} else if d.Type().IsRegular() {
+			_ = r.Chmod(p, 0o600)
+		}
+		return nil
+	})
+	_ = r.Close()
+	return os.RemoveAll(path)
+}
+
+// gitReal runs git for package fetching.
+//
+// Unlike runtime_ctx_scm.go operations, this preserves the user's git config
+// and auth environment (GIT_CONFIG_*, HOME, SSH_AUTH_SOCK) so URL rewrites and
+// credential helpers work, while overriding side-effecting config keys,
+// stripping repo-scoping GIT_* variables so git hooks cannot redirect package
+// fetches onto the caller's repository, and setting GIT_TERMINAL_PROMPT=0 so
+// headless runs never hang waiting on a tty.
+func gitReal(ctx context.Context, d string, args ...string) (string, error) {
+	fullArgs := append([]string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "init.templateDir=",
+		"-c", "core.fsmonitor=false",
+		"-c", "gc.auto=0",
+		"-c", "maintenance.auto=false",
+		"-c", "init.defaultObjectFormat=sha1",
+	}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Dir = d
+	cmd.Env = gitFetchEnv(os.Environ())
+	stdout := buffers.get()
+	stderr := buffers.get()
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := execsupport.Run(ctx, cmd)
+	outStr := stdout.String()
+	errStr := stderr.String()
+	buffers.push(stdout)
+	buffers.push(stderr)
+	if err != nil {
+		combined := strings.TrimSpace(outStr + "\n" + errStr)
+		return "", fmt.Errorf("git %s: %w\n%s", strings.Join(args, " "), err, combined)
+	}
+	return outStr, nil
+}
+
+// gitFetchEnv filters out repository-scoping and init-affecting GIT_*
+// variables inherited from callers such as git hooks, while preserving config
+// and auth variables.
+func gitFetchEnv(environ []string) []string {
+	filtered := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		key, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_DIR",
+			"GIT_WORK_TREE",
+			"GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_COMMON_DIR",
+			"GIT_PREFIX",
+			"GIT_SUPER_PREFIX",
+			"GIT_QUARANTINE_PATH",
+			"GIT_DEFAULT_HASH",
+			"GIT_TEMPLATE_DIR",
+			"GIT_CONFIG",
+			"GIT_GRAFT_FILE",
+			"GIT_SHALLOW_FILE",
+			"GIT_IMPLICIT_WORK_TREE",
+			"GIT_NO_REPLACE_OBJECTS",
+			"GIT_REPLACE_REF_BASE",
+			"GIT_NAMESPACE":
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return append(filtered, "GIT_TERMINAL_PROMPT=0")
 }
 
 // isDir returns an error if the path is not a directory.

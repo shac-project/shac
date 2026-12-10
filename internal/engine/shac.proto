@@ -27,9 +27,9 @@ message Document {
   bool allow_network = 2;
   // Full list of all loaded package dependencies.
   Requirements requirements = 3;
-  // Digests of all direct and indirect dependencies to confirm the code was not
-  // modified.
-  Sum sum = 4;
+  // Field 4 was previously `Sum sum`.
+  reserved 4;
+  reserved "sum";
   // When set, refers to a local copy to use.
   string vendor_path = 5;
   // File paths to ignore/un-ignore. Syntax matches that of .gitignore. See
@@ -82,7 +82,8 @@ message PassthroughEnv {
 }
 
 // Requirements lists all the external dependencies, both direct and transitive
-// (indirect).
+// (indirect). When vendor_path is not set, remote dependencies are cached under
+// $SHAC_CACHE_DIR/pkgs (or the user cache directory).
 message Requirements {
   // direct are packages referenced by the starlark code via a load() statement.
   repeated Dependency direct = 1;
@@ -99,28 +100,9 @@ message Dependency {
   // alias is an optional shorthand alias. This is how this is referenced to in
   // load() statements.
   string alias = 2;
-  // version is the pinned version to use the dependency.
+  // version is the pinned 40-character lowercase hex Git commit SHA.
+  // Optional when vendor_path is set.
   string version = 3;
-}
-
-// Sum is the digest of known dependencies.
-message Sum {
-  repeated Known known = 1;
-}
-
-// Known is the multiple known digests of a single dependency.
-message Known {
-  string url = 1;
-  repeated VersionDigest seen = 2;
-}
-
-// VersionDigest is a version:digest pair.
-message VersionDigest {
-  // version is one of the version referred to directly or transitively.
-  string version = 1;
-  // digest is the hash of the content of the dependency. It uses the same
-  // hashing algorithm than go.sum. See https://golang.org/x/mod/sumdb/dirhash.
-  string digest = 2;
 }
 
 // Property is a property name.

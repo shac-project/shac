@@ -1654,8 +1654,7 @@ func runTestsInner(ctx context.Context, tmpdir string, o *Options) error {
 	if err != nil {
 		return err
 	}
-	pkgMgr := NewPackageManager(tmpdir)
-	packages, err := pkgMgr.RetrievePackages(ctx, root, &doc)
+	packages, err := retrievePackagesForRoot(ctx, root, o.cacheDir, tmpdir, &doc)
 	if err != nil {
 		return err
 	}

@@ -26,6 +26,8 @@ import (
 
 func TestDocument_Validate(t *testing.T) {
 	t.Parallel()
+	const validSHA = "0123456789abcdef0123456789abcdef01234567"
+	const shaErr = "version must be a 40-character lowercase hex commit SHA"
 	data := []struct {
 		in  string
 		err string
@@ -37,7 +39,7 @@ func TestDocument_Validate(t *testing.T) {
 				"}\n",
 			"cannot contain duplicate property name in allowed_findings_properties: alice",
 		},
-		// Dependency.Validate().
+		// Dependency.validate().
 		{
 			"requirements {\n" +
 				"  direct {\n" +
@@ -74,179 +76,74 @@ func TestDocument_Validate(t *testing.T) {
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"^\"\n" +
+				"    version: \"v1.0.0\"\n" +
 				"  }\n" +
 				"}\n",
-			"direct require block #1: version is invalid",
-		},
-
-		// Known.Validate()
-		{
-			"requirements {\n" +
-				"  direct {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"  }\n" +
-				"}\n",
-			"sum known block #1: url must be set",
+			"direct require block #1: " + shaErr,
 		},
 		{
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"^\"\n" +
+				"    version: \"pull/12/head\"\n" +
 				"  }\n" +
 				"}\n",
-			"sum known block #1: url is invalid: unclean url ^",
+			"direct require block #1: " + shaErr,
 		},
 		{
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/foo\"\n" +
+				"    version: \"refs/changes/45/12345/12\"\n" +
 				"  }\n" +
 				"}\n",
-			"sum known block #1: there must be at least on seen entry",
+			"direct require block #1: " + shaErr,
 		},
 		{
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"    }\n" +
+				"    version: \"0123456789ABCDEF0123456789abcdef01234567\"\n" +
 				"  }\n" +
 				"}\n",
-			"sum known block #1: seen block #1: version must be set",
+			"direct require block #1: " + shaErr,
 		},
 		{
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/foo\"\n" +
-				"    seen {\n" +
-				"      version: \"<\"\n" +
-				"    }\n" +
+				"    version: \"0123456\"\n" +
 				"  }\n" +
 				"}\n",
-			"sum known block #1: seen block #1: version is invalid",
+			"direct require block #1: " + shaErr,
 		},
 		{
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"    }\n" +
+				"    version: \"--all\"\n" +
 				"  }\n" +
 				"}\n",
-			"sum known block #1: seen block #1: digest must be set",
+			"direct require block #1: " + shaErr,
 		},
 		{
-			"requirements {\n" +
+			"vendor_path: \"vendor\"\n" +
+				"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"123\"\n" +
-				"    }\n" +
 				"  }\n" +
 				"}\n",
-			"sum known block #1: seen block #1: digest is invalid, must start with \"h1:\"",
+			"",
 		},
 		{
-			"requirements {\n" +
+			"vendor_path: \"vendor\"\n" +
+				"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:a\"\n" +
-				"    }\n" +
+				"    version: \"v1.0.0\"\n" +
 				"  }\n" +
 				"}\n",
-			"sum known block #1: seen block #1: digest is invalid, illegal base64 data at input byte 0",
-		},
-		{
-			"requirements {\n" +
-				"  direct {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:AAAAAAAAAAAAAAAAAAAAAA==\"\n" +
-				"    }\n" +
-				"  }\n" +
-				"}\n",
-			"sum known block #1: seen block #1: digest is invalid, expected 32 bytes, got 16",
-		},
-		{
-			"requirements {\n" +
-				"  direct {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-				"    }\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-				"    }\n" +
-				"  }\n" +
-				"}\n",
-			"sum known block #1: seen block #2: version must be sorted",
+			"direct require block #1: " + shaErr,
 		},
 
 		// Document.Validate()
@@ -296,7 +193,7 @@ func TestDocument_Validate(t *testing.T) {
 			"requirements {\n" +
 				"  indirect {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"}\n",
 			"cannot have indirect dependency without direct one",
@@ -305,11 +202,11 @@ func TestDocument_Validate(t *testing.T) {
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"}\n",
 			"direct require block #2: example.com/bar was already listed",
@@ -318,11 +215,11 @@ func TestDocument_Validate(t *testing.T) {
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"  indirect {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"}\n",
 			"indirect require block #1: example.com/bar was already listed",
@@ -331,39 +228,7 @@ func TestDocument_Validate(t *testing.T) {
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n",
-			"dependency example.com/bar doesn't have a known block",
-		},
-		{
-			"requirements {\n" +
-				"  direct {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"  indirect {\n" +
-				"    url: \"example.com/foo\"\n" +
-				"    alias: \"example\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-				"    }\n" +
-				"  }\n" +
-				"}\n",
-			"dependency example.com/foo doesn't have a known block",
-		},
-		{
-			"requirements {\n" +
-				"  direct {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"  indirect {\n" +
 				"  }\n" +
@@ -375,12 +240,12 @@ func TestDocument_Validate(t *testing.T) {
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
 				"    alias: \"hi\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"  direct {\n" +
 				"    url: \"example.com/foo\"\n" +
 				"    alias: \"hi\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"}\n",
 			"direct require block #2: alias hi was already listed",
@@ -390,80 +255,21 @@ func TestDocument_Validate(t *testing.T) {
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
 				"    alias: \"hi\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"  indirect {\n" +
 				"    url: \"example.com/foo\"\n" +
 				"    alias: \"hi\"\n" +
-				"    version: \"123\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"}\n",
 			"indirect require block #1: alias hi was already listed",
 		},
 		{
-			"sum {\n" +
-				"  known {\n" +
-				"  }\n" +
-				"}\n",
-			"cannot have sum without at least one dependency",
-		},
-		{
 			"requirements {\n" +
 				"  direct {\n" +
 				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"abc\"\n" +
-				"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-				"    }\n" +
-				"  }\n" +
-				"}\n",
-			"dependency example.com/bar doesn't have a known version 123",
-		},
-		{
-			"requirements {\n" +
-				"  direct {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-				"    }\n" +
-				"  }\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-				"    }\n" +
-				"  }\n" +
-				"}\n",
-			"sum known block #2: example.com/bar was already listed",
-		},
-		{
-			"requirements {\n" +
-				"  direct {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    version: \"123\"\n" +
-				"  }\n" +
-				"}\n" +
-				"sum {\n" +
-				"  known {\n" +
-				"    url: \"example.com/bar\"\n" +
-				"    seen {\n" +
-				"      version: \"123\"\n" +
-				"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-				"    }\n" +
+				"    version: \"" + validSHA + "\"\n" +
 				"  }\n" +
 				"}\n",
 			"",
@@ -485,49 +291,6 @@ func TestDocument_Validate(t *testing.T) {
 				t.Fatal("expected error")
 			}
 		})
-	}
-}
-
-func TestSumDigest(t *testing.T) {
-	t.Parallel()
-	in := "requirements {\n" +
-		"  direct {\n" +
-		"    url: \"example.com/bar\"\n" +
-		"    version: \"123\"\n" +
-		"  }\n" +
-		"}\n" +
-		"sum {\n" +
-		"  known {\n" +
-		"    url: \"example.com/bar\"\n" +
-		"    seen {\n" +
-		"      version: \"1\"\n" +
-		"      digest: \"h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8=\"\n" +
-		"    }\n" +
-		"    seen {\n" +
-		"      version: \"123\"\n" +
-		"      digest: \"h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=\"\n" +
-		"    }\n" +
-		"  }\n" +
-		"}\n"
-	doc := Document{}
-	if err := prototext.Unmarshal([]byte(in), &doc); err != nil {
-		t.Fatal(err)
-	}
-	if err := doc.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	data := []struct {
-		version string
-		digest  string
-	}{
-		{"1", "h1:aTJP/BKFRt3cFy4roLF+fH8j9zClpPRrn/UIuwM/6y8="},
-		{"123", "h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ="},
-		{"999", ""},
-	}
-	for _, l := range data {
-		if d := doc.Sum.Digest("example.com/bar", l.version); d != l.digest {
-			t.Fatalf("%s: want %s, got %s", l.version, l.digest, d)
-		}
 	}
 }
 
@@ -564,10 +327,9 @@ func TestCleanURL(t *testing.T) {
 			errors.New("unexpected query for foo?bar"),
 		},
 		{
-			// TODO(maruel): Surprising.
 			"example.com/foo?",
-			"https://example.com/foo?",
-			nil,
+			"",
+			errors.New("unexpected query for example.com/foo?"),
 		},
 		{
 			"foo#",
@@ -578,6 +340,66 @@ func TestCleanURL(t *testing.T) {
 			"foo#bar",
 			"",
 			errors.New("unexpected fragment for foo#bar"),
+		},
+		{
+			"example.com/../../etc",
+			"",
+			errors.New("unclean url example.com/../../etc"),
+		},
+		{
+			"example.com/foo/./bar",
+			"",
+			errors.New("unclean url example.com/foo/./bar"),
+		},
+		{
+			"example.com/foo\\bar",
+			"",
+			errors.New("unclean url example.com/foo\\bar"),
+		},
+		{
+			"//../foo",
+			"",
+			errors.New("unclean url //../foo"),
+		},
+		{
+			"//example.com/foo",
+			"",
+			errors.New("unclean url //example.com/foo"),
+		},
+		{
+			"../foo",
+			"",
+			errors.New("unclean url ../foo"),
+		},
+		{
+			"./foo",
+			"",
+			errors.New("unclean url ./foo"),
+		},
+		{
+			"example.com/foo/",
+			"",
+			errors.New("unclean url example.com/foo/"),
+		},
+		{
+			"example.com//foo",
+			"",
+			errors.New("unclean url example.com//foo"),
+		},
+		{
+			"example.com/a//b",
+			"",
+			errors.New("unclean url example.com/a//b"),
+		},
+		{
+			"user@example.com/foo",
+			"",
+			errors.New("unclean url user@example.com/foo"),
+		},
+		{
+			"@example.com/foo",
+			"",
+			errors.New("unclean url @example.com/foo"),
 		},
 	}
 	for i := range data {

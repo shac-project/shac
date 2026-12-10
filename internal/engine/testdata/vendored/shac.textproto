@@ -18,15 +18,5 @@ vendor_path: "vendor"
 requirements {
   direct {
     url: "example.com/foo"
-    version: "unspecified"
-  }
-}
-sum {
-  known {
-    url: "example.com/foo"
-    seen {
-      version: "unspecified"
-      digest: "h1:mMeUDgNiVbXSAAycH71G2ZqOgTMRe5ujBGSSymGUlj0="
-    }
   }
 }
