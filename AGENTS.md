@@ -57,6 +57,6 @@ Docstrings are parsed by LUCI's `docstring.Parse`, which fails silently:
   docs-only commits don't need a bump. Stacked user-visible changes each bump
   once, in order.
 - When changing the Go version, update every `LINT.IfChange(goversion)` block
-  listed in `go.mod`. Nothing enforces this automatically.
+  listed in `go.mod` (enforced by `shac check`).
 - Use `GOWORK=off` when running `go mod tidy` or `go mod vendor`, so a parent
   `go.work` doesn't interfere.

@@ -41,7 +41,7 @@ jobs:
       run: git config --global core.autocrlf false
     - uses: actions/checkout@v3
       with:
-        fetch-depth: 2
+        fetch-depth: 0
     # Required by nsjail.
     - name: Enable unprivileged user namespaces
       if: matrix.os == 'ubuntu-latest'
