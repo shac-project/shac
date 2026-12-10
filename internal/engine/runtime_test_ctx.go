@@ -334,13 +334,23 @@ func testingFile(ctx context.Context, s *shacState, name string, args starlark.T
 	var argaction starlark.String = "M"
 	var argaffectedLines starlark.Value = starlark.None
 	var argaffected starlark.Bool = true
+	var argoldContent starlark.Value = starlark.None
 	if err := starlark.UnpackArgs(name, args, kwargs,
 		"content?", &argcontent,
 		"action?", &argaction,
 		"affected_lines??", &argaffectedLines,
 		"affected?", &argaffected,
+		"old_content??", &argoldContent,
 	); err != nil {
 		return nil, err
+	}
+	if argoldContent != starlark.None {
+		if _, ok := argoldContent.(starlark.String); !ok {
+			return nil, fmt.Errorf("for parameter \"old_content\": got %s, want str", argoldContent.Type())
+		}
+		if argaction == "A" {
+			return nil, errors.New("for parameter \"old_content\": cannot be specified when action is \"A\"")
+		}
 	}
 	parsedLines, err := parseCustomAffectedLines(argaffectedLines)
 	if err != nil {
@@ -349,11 +359,41 @@ func testingFile(ctx context.Context, s *shacState, name string, args starlark.T
 	res := toValue("file_spec", starlark.StringDict{
 		"action":         argaction,
 		"affected":       argaffected,
-		"content":        argcontent,
 		"affected_lines": parsedLines,
+		"content":        argcontent,
+		"old_content":    argoldContent,
 	})
 	res.Freeze()
 	return res, nil
+}
+
+func splitDiffLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	lines := strings.SplitAfter(s, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func computeAffectedLines(oldContent, newContent string) starlark.Value {
+	if strings.ContainsRune(oldContent, 0) || strings.ContainsRune(newContent, 0) {
+		return make(starlark.Tuple, 0)
+	}
+	oldLines := splitDiffLines(oldContent)
+	newLines := splitDiffLines(newContent)
+	var res starlark.Tuple
+	for _, op := range difflib.NewMatcherWithJunk(oldLines, newLines, false, nil).GetOpCodes() {
+		if op.Tag == 'r' || op.Tag == 'i' {
+			for i, l := range newLines[op.J1:op.J2] {
+				res = append(res, starlark.Tuple{starlark.MakeInt(op.J1 + 1 + i), starlark.String(strings.TrimSuffix(l, "\n"))})
+			}
+		}
+	}
+	res.Freeze()
+	return res
 }
 
 func parseCustomAffectedLines(v starlark.Value) (starlark.Value, error) {
@@ -432,18 +472,37 @@ func parseLinePair(numVal, textVal starlark.Value) (int, starlark.String, error)
 func testingCommit(ctx context.Context, s *shacState, name string, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var arghash starlark.String = "0000000000000000000000000000000000000000"
 	var argmessage starlark.String
+	var argfiles *starlark.Dict
+	var argisMerge starlark.Bool
 	if err := starlark.UnpackArgs(name, args, kwargs,
 		"hash?", &arghash,
 		"message?", &argmessage,
+		"files??", &argfiles,
+		"is_merge?", &argisMerge,
 	); err != nil {
 		return nil, err
 	}
 	if arghash == "" {
 		return nil, errors.New("for parameter \"hash\": must not be empty")
 	}
+	var filesVal starlark.Value = starlark.None
+	if argfiles != nil {
+		if _, _, err := parseVirtualFiles(argfiles, "", "files"); err != nil {
+			return nil, err
+		}
+		copied := starlark.NewDict(argfiles.Len())
+		for _, kv := range argfiles.Items() {
+			if err := copied.SetKey(kv[0], kv[1]); err != nil {
+				return nil, err
+			}
+		}
+		filesVal = copied
+	}
 	res := toValue("commit", starlark.StringDict{
-		"hash":    arghash,
-		"message": argmessage,
+		"files":    filesVal,
+		"hash":     arghash,
+		"is_merge": argisMerge,
+		"message":  argmessage,
 	})
 	res.Freeze()
 	return res, nil
@@ -748,9 +807,11 @@ func isWithinDir(target, dir string) bool {
 // gets the same lazily-computed metadata as a real file.
 type virtualFile struct {
 	fileImpl
-	content     string
-	customLines starlark.Value
-	affected    bool
+	content       string
+	hasOldContent bool
+	oldContent    string
+	customLines   starlark.Value
+	affected      bool
 }
 
 func newVirtualFile(path, action, content string, affected bool) *virtualFile {
@@ -761,9 +822,42 @@ func newVirtualFile(path, action, content string, affected bool) *virtualFile {
 	}
 }
 
+type virtualCommit struct {
+	commit scmCommit
+	files  []*virtualFile
+}
+
 type virtualSCM struct {
-	files      []*virtualFile
-	scmCommits []scmCommit
+	files            []*virtualFile
+	commitsList      []virtualCommit
+	uncommittedFiles []*virtualFile
+}
+
+func (v *virtualSCM) findVirtualFile(fi file) *virtualFile {
+	if impl, ok := fi.(*fileImpl); ok {
+		for _, f := range v.files {
+			if &f.fileImpl == impl {
+				return f
+			}
+		}
+		for _, f := range v.uncommittedFiles {
+			if &f.fileImpl == impl {
+				return f
+			}
+		}
+		for _, vc := range v.commitsList {
+			for _, f := range vc.files {
+				if &f.fileImpl == impl {
+					return f
+				}
+			}
+		}
+	}
+	idx := slices.IndexFunc(v.files, func(f *virtualFile) bool { return f.path == fi.rootedpath() })
+	if idx >= 0 {
+		return v.files[idx]
+	}
+	return nil
 }
 
 func (v *virtualSCM) affectedFiles(ctx context.Context, filter fileFilter) ([]file, error) {
@@ -792,24 +886,130 @@ func (v *virtualSCM) allFiles(ctx context.Context, filter fileFilter) ([]file, e
 }
 
 func (v *virtualSCM) affectedLines(ctx context.Context, fi file, changedOnly bool) (starlark.Value, error) {
-	// fileImpl.getMetadata passes the embedded *fileImpl rather than the
-	// *virtualFile, so look the file up by path.
-	idx := slices.IndexFunc(v.files, func(f *virtualFile) bool { return f.path == fi.rootedpath() })
-	if idx < 0 {
+	vf := v.findVirtualFile(fi)
+	if vf == nil {
 		return make(starlark.Tuple, 0), nil
 	}
-	vf := v.files[idx]
 	if vf.customLines != nil && vf.customLines != starlark.None {
 		return vf.customLines, nil
 	}
-	if vf.a == "D" || (vf.a == "" && changedOnly) {
+	if vf.a == "D" {
 		return make(starlark.Tuple, 0), nil
+	}
+	if vf.a == "" {
+		if changedOnly {
+			return make(starlark.Tuple, 0), nil
+		}
+		return affectedLinesWholeBytes([]byte(vf.content))
+	}
+	if vf.hasOldContent {
+		return computeAffectedLines(vf.oldContent, vf.content), nil
 	}
 	return affectedLinesWholeBytes([]byte(vf.content))
 }
 
-func (v *virtualSCM) commits(ctx context.Context) ([]scmCommit, error) {
-	return slices.Clone(v.scmCommits), nil
+func (v *virtualSCM) oldContent(ctx context.Context, fi file, maxSize int64) ([]byte, bool, error) {
+	vf := v.findVirtualFile(fi)
+	if vf == nil || vf.a == "A" {
+		return nil, false, nil
+	}
+	if vf.hasOldContent {
+		return truncateReadBytes(vf.oldContent, maxSize), true, nil
+	}
+	if vf.a == "" {
+		return truncateReadBytes(vf.content, maxSize), true, nil
+	}
+	return nil, false, nil
+}
+
+func (v *virtualSCM) hasAffectedUncommitted() bool {
+	for _, f := range v.uncommittedFiles {
+		if f.affected {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *virtualSCM) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
+	res := make([]scmCommit, 0, len(v.commitsList)+1)
+	if includeUncommitted && v.hasAffectedUncommitted() {
+		res = append(res, scmCommit{hash: "", message: ""})
+	}
+	for _, vc := range v.commitsList {
+		res = append(res, vc.commit)
+	}
+	return res, nil
+}
+
+func (v *virtualSCM) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	var list []*virtualFile
+	if hash == "" {
+		list = v.uncommittedFiles
+	} else {
+		for _, vc := range v.commitsList {
+			if vc.commit.hash == hash {
+				list = vc.files
+				break
+			}
+		}
+	}
+	var res []file
+	for _, f := range list {
+		if !f.affected {
+			continue
+		}
+		if f.a == "D" && !filter.includeDeleted {
+			continue
+		}
+		res = append(res, f)
+	}
+	return res, nil
+}
+
+func truncateReadBytes(content string, maxSize int64) []byte {
+	b := []byte(content)
+	limit := clampReadSize(maxSize)
+	if int64(len(b)) > limit {
+		b = b[:limit]
+	}
+	return b
+}
+
+func (v *virtualSCM) commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error) {
+	if hash == "" {
+		for _, f := range v.uncommittedFiles {
+			if f.path == relPath {
+				if f.a == "D" {
+					return nil, fs.ErrNotExist
+				}
+				return truncateReadBytes(f.content, maxSize), nil
+			}
+		}
+		for _, f := range v.files {
+			if f.path == relPath {
+				if f.a == "D" {
+					return nil, fs.ErrNotExist
+				}
+				return truncateReadBytes(f.content, maxSize), nil
+			}
+		}
+		return nil, fs.ErrNotExist
+	}
+	for _, vc := range v.commitsList {
+		if vc.commit.hash == hash {
+			for _, f := range vc.files {
+				if f.path == relPath {
+					if f.a == "D" {
+						return nil, fs.ErrNotExist
+					}
+					return truncateReadBytes(f.content, maxSize), nil
+				}
+			}
+			return nil, fs.ErrNotExist
+		}
+	}
+	return nil, fs.ErrNotExist
 }
 
 type testReport struct {
@@ -1021,6 +1221,7 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 	var argexecMocks starlark.Sequence
 	var argcheckArgs = starlark.NewDict(0)
 	var argsubdir starlark.String
+	var arguncommittedFiles *starlark.Dict
 	if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
 		"check", &argcheck,
 		"files?", &argfiles,
@@ -1029,6 +1230,7 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 		"exec_mocks?", &argexecMocks,
 		"args?", &argcheckArgs,
 		"subdir?", &argsubdir,
+		"uncommitted_files??", &arguncommittedFiles,
 	); err != nil {
 		return nil, err
 	}
@@ -1043,12 +1245,20 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 		}
 	}
 
-	virtualFiles, shadowedPaths, err := parseVirtualFiles(argfiles, subdir)
+	virtualFiles, shadowedPaths, err := parseVirtualFiles(argfiles, subdir, "files")
 	if err != nil {
 		return nil, err
 	}
 
-	scmCommits, err := parseVirtualCommits(argcommits)
+	var uncommittedFiles []*virtualFile
+	if arguncommittedFiles != nil {
+		uncommittedFiles, _, err = parseVirtualFiles(arguncommittedFiles, subdir, "uncommitted_files")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	virtualCommits, err := parseVirtualCommits(argcommits, subdir)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,7 +1302,7 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 	var mocksMu sync.Mutex
 	// runPass runs the checks once against files and returns their report.
 	// If only is non-nil, just the checks whose names are in it run.
-	runPass := func(files []*virtualFile, only map[string]bool, pi func(*starlark.Thread, string)) (*testReport, error) {
+	runPass := func(files, uncommitted []*virtualFile, only map[string]bool, pi func(*starlark.Thread, string)) (*testReport, error) {
 		testRootDir, passErr := s.newTempDir()
 		if passErr != nil {
 			return nil, passErr
@@ -1115,8 +1325,9 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 
 		rep := newTestReport(subdir)
 		vscm := &virtualSCM{
-			files:      files,
-			scmCommits: scmCommits,
+			files:            files,
+			commitsList:      virtualCommits,
+			uncommittedFiles: uncommitted,
 		}
 
 		var cState *shacState
@@ -1236,7 +1447,7 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 
 	// Prints from the check under test (and from exec_mock handlers) belong
 	// in the calling test's output, so reuse the test thread's print impl.
-	rep, err := runPass(virtualFiles, nil, th.Print)
+	rep, err := runPass(virtualFiles, uncommittedFiles, nil, th.Print)
 	if err != nil {
 		return nil, err
 	}
@@ -1247,10 +1458,10 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 		}
 	}
 
-	contents, err := applyTestFixes(virtualFiles, rep, func(files []*virtualFile, only map[string]bool) (*testReport, error) {
+	contents, err := applyTestFixes(virtualFiles, uncommittedFiles, rep, func(files, uncommitted []*virtualFile, only map[string]bool) (*testReport, error) {
 		// Re-runs only exist to compute res.files, so their output would
 		// just be confusing duplicates of the first pass's output.
-		return runPass(files, only, func(*starlark.Thread, string) {})
+		return runPass(files, uncommitted, only, func(*starlark.Thread, string) {})
 	})
 	if err != nil {
 		return nil, err
@@ -1291,7 +1502,7 @@ func testingRun(th *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, 
 // against the original contents. Instead, the checks whose findings were
 // skipped are re-run via rerun against the partially-fixed files until
 // nothing is skipped, so that res.files matches what `shac fix` would write.
-func applyTestFixes(files []*virtualFile, rep *testReport, rerun func([]*virtualFile, map[string]bool) (*testReport, error)) (map[string]string, error) {
+func applyTestFixes(files, uncommittedFiles []*virtualFile, rep *testReport, rerun func([]*virtualFile, []*virtualFile, map[string]bool) (*testReport, error)) (map[string]string, error) {
 	contents := make(map[string]string, len(files))
 	for _, vf := range files {
 		if vf.a != "D" {
@@ -1342,11 +1553,28 @@ func applyTestFixes(files []*virtualFile, rep *testReport, rerun func([]*virtual
 		nextFiles := make([]*virtualFile, 0, len(files))
 		for _, vf := range files {
 			// Custom affected_lines describe the original contents, so let
-			// re-runs compute them from the fixed contents instead.
-			nextFiles = append(nextFiles, newVirtualFile(vf.path, vf.a, contents[vf.path], vf.affected))
+			// re-runs compute them from the fixed contents instead, while
+			// preserving old_content so old_content() stays accurate.
+			next := newVirtualFile(vf.path, vf.a, contents[vf.path], vf.affected)
+			next.hasOldContent = vf.hasOldContent
+			next.oldContent = vf.oldContent
+			nextFiles = append(nextFiles, next)
+		}
+		nextUncommitted := make([]*virtualFile, 0, len(uncommittedFiles))
+		for _, vf := range uncommittedFiles {
+			content := vf.content
+			if vf.a != "D" {
+				if updated, ok := contents[vf.path]; ok {
+					content = updated
+				}
+			}
+			next := newVirtualFile(vf.path, vf.a, content, vf.affected)
+			next.hasOldContent = vf.hasOldContent
+			next.oldContent = vf.oldContent
+			nextUncommitted = append(nextUncommitted, next)
 		}
 		var err error
-		rep, err = rerun(nextFiles, skippedChecks)
+		rep, err = rerun(nextFiles, nextUncommitted, skippedChecks)
 		if err != nil {
 			return nil, err
 		}
@@ -1409,7 +1637,7 @@ func resolveChecksToRun(ctx context.Context, th *starlark.Thread, cState *shacSt
 	return []*registeredCheck{{check: c}}, nil
 }
 
-func parseVirtualFiles(filesDict *starlark.Dict, subdir string) ([]*virtualFile, map[string]bool, error) {
+func parseVirtualFiles(filesDict *starlark.Dict, subdir, paramName string) ([]*virtualFile, map[string]bool, error) {
 	var virtualFiles []*virtualFile
 	shadowedPaths := make(map[string]bool)
 	for dir := subdir; dir != "." && dir != ""; dir = path.Dir(dir) {
@@ -1418,11 +1646,11 @@ func parseVirtualFiles(filesDict *starlark.Dict, subdir string) ([]*virtualFile,
 	for _, kv := range filesDict.Items() {
 		pathVal, ok := kv[0].(starlark.String)
 		if !ok {
-			return nil, nil, fmt.Errorf("for parameter \"files\": key must be str, got %s", kv[0].Type())
+			return nil, nil, fmt.Errorf("for parameter %q: key must be str, got %s", paramName, kv[0].Type())
 		}
 		rel := string(pathVal)
 		if strings.Contains(rel, "\\") || path.IsAbs(rel) || path.Clean(rel) != rel || strings.HasPrefix(rel, "../") || rel == ".." || rel == "." {
-			return nil, nil, fmt.Errorf("for parameter \"files\": invalid relative path %q", rel)
+			return nil, nil, fmt.Errorf("for parameter %q: invalid relative path %q", paramName, rel)
 		}
 		for dir := path.Join(subdir, rel); dir != "." && dir != ""; dir = path.Dir(dir) {
 			shadowedPaths[dir] = true
@@ -1434,16 +1662,21 @@ func parseVirtualFiles(filesDict *starlark.Dict, subdir string) ([]*virtualFile,
 			vf.content = string(v)
 		case *starlarkstruct.Struct:
 			if v.Constructor() != starlark.String("file_spec") {
-				return nil, nil, fmt.Errorf("for parameter \"files\": value for %q must be str or testing.file(), got %s", rel, v.String())
+				return nil, nil, fmt.Errorf("for parameter %q: value for %q must be str or testing.file(), got %s", paramName, rel, v.String())
 			}
 			actionVal, _ := v.Attr("action")
 			affectedVal, _ := v.Attr("affected")
 			contentVal, _ := v.Attr("content")
 			affectedLinesVal, _ := v.Attr("affected_lines")
+			oldContentVal, _ := v.Attr("old_content")
 			vf.a = string(actionVal.(starlark.String))
 			vf.affected = bool(affectedVal.(starlark.Bool))
 			vf.content = string(contentVal.(starlark.String))
 			vf.customLines = affectedLinesVal
+			if oldContentVal != nil && oldContentVal != starlark.None {
+				vf.hasOldContent = true
+				vf.oldContent = string(oldContentVal.(starlark.String))
+			}
 			// Match real SCMs, where files that weren't modified relative
 			// to upstream have no action (and therefore no changed lines).
 			// Unaffected deleted files keep their action so they stay
@@ -1452,7 +1685,7 @@ func parseVirtualFiles(filesDict *starlark.Dict, subdir string) ([]*virtualFile,
 				vf.a = ""
 			}
 		default:
-			return nil, nil, fmt.Errorf("for parameter \"files\": value for %q must be str or testing.file(), got %s", rel, kv[1].Type())
+			return nil, nil, fmt.Errorf("for parameter %q: value for %q must be str or testing.file(), got %s", paramName, rel, kv[1].Type())
 		}
 		virtualFiles = append(virtualFiles, vf)
 	}
@@ -1462,11 +1695,12 @@ func parseVirtualFiles(filesDict *starlark.Dict, subdir string) ([]*virtualFile,
 	return virtualFiles, shadowedPaths, nil
 }
 
-func parseVirtualCommits(seq starlark.Sequence) ([]scmCommit, error) {
+func parseVirtualCommits(seq starlark.Sequence, subdir string) ([]virtualCommit, error) {
 	if seq == nil {
 		return nil, nil
 	}
-	var res []scmCommit
+	var res []virtualCommit
+	seenHashes := make(map[string]bool)
 	iter := seq.Iterate()
 	defer iter.Done()
 	var elem starlark.Value
@@ -1486,7 +1720,37 @@ func parseVirtualCommits(seq starlark.Sequence) ([]scmCommit, error) {
 			if !ok1 || !ok2 {
 				return nil, errors.New("for parameter \"commits\": commit \"hash\" and \"message\" must be str")
 			}
-			res = append(res, scmCommit{hash: string(h), message: string(m)})
+			hashStr := string(h)
+			if hashStr == "" {
+				return nil, errors.New("for parameter \"commits\": commit \"hash\" must not be empty")
+			}
+			if seenHashes[hashStr] {
+				return nil, fmt.Errorf("for parameter \"commits\": duplicate commit hash %q", hashStr)
+			}
+			seenHashes[hashStr] = true
+			var commitFiles []*virtualFile
+			if filesVal, filesErr := v.Attr("files"); filesErr == nil && filesVal != nil && filesVal != starlark.None {
+				filesDict, ok := filesVal.(*starlark.Dict)
+				if !ok {
+					return nil, fmt.Errorf("for parameter \"commits\": commit \"files\" must be dict, got %s", filesVal.Type())
+				}
+				commitFiles, _, err = parseVirtualFiles(filesDict, subdir, "commits.files")
+				if err != nil {
+					return nil, err
+				}
+			}
+			var isMerge bool
+			if mergeVal, mergeErr := v.Attr("is_merge"); mergeErr == nil && mergeVal != nil && mergeVal != starlark.None {
+				b, ok := mergeVal.(starlark.Bool)
+				if !ok {
+					return nil, fmt.Errorf("for parameter \"commits\": commit \"is_merge\" must be bool, got %s", mergeVal.Type())
+				}
+				isMerge = bool(b)
+			}
+			res = append(res, virtualCommit{
+				commit: scmCommit{hash: hashStr, message: string(m), isMerge: isMerge},
+				files:  commitFiles,
+			})
 		default:
 			return nil, fmt.Errorf("for parameter \"commits\": element must be testing.commit(), got %s", elem.Type())
 		}

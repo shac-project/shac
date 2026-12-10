@@ -1308,3 +1308,232 @@ func TestRunTests_Cancel(t *testing.T) {
 		t.Fatalf("canceled tests shouldn't be reported, got %v", rep.results)
 	}
 }
+
+func TestRunTests_CommitInspectionAndOldContent(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+
+	writeFile(t, root, "commit_test.star", ""+
+		"def test_commit_files_and_uncommitted():\n"+
+		"    def _check(ctx):\n"+
+		"        without = ctx.scm.commits()\n"+
+		"        asserts.eq([c.hash for c in without], ['c2', 'c1'])\n"+
+		"        with_uncommitted = ctx.scm.commits(include_uncommitted = True)\n"+
+		"        asserts.eq([c.hash for c in with_uncommitted], ['', 'c2', 'c1'])\n"+
+		"\n"+
+		"        u = with_uncommitted[0]\n"+
+		"        asserts.eq(u.message, '')\n"+
+		"        asserts.eq(sorted(u.changed_files().keys()), ['a.txt'])\n"+
+		"        asserts.eq(str(u.read_file('a.txt')), 'u1\\nu2\\n')\n"+
+		"        asserts.eq(str(u.read_file('a.txt', size = 2)), 'u1')\n"+
+		"        # Falls back to workspace files when not in uncommitted_files.\n"+
+		"        asserts.eq(str(u.read_file('ws.txt')), 'workspace\\n')\n"+
+		"        asserts.fails(lambda: ctx.emit.commit_message_finding(level = 'error', message = 'x', commit = u), 'uncommitted')\n"+
+		"\n"+
+		"        c2 = with_uncommitted[1]\n"+
+		"        asserts.eq(sorted(c2.changed_files().keys()), ['a.txt'])\n"+
+		"        asserts.eq(sorted(c2.changed_files(include_deleted = True).keys()), ['a.txt', 'del.txt'])\n"+
+		"        asserts.eq(str(c2.read_file('a.txt')), 'line1\\nline3\\n')\n"+
+		"        asserts.eq(str(c2.read_file('ctx.txt')), 'context\\n')\n"+
+		"        asserts.fails(lambda: c2.read_file('del.txt'), 'not found')\n"+
+		"        meta = c2.changed_files()['a.txt']\n"+
+		"        asserts.eq(str(meta.old_content()), 'line1\\nline2\\nline3\\n')\n"+
+		"        asserts.eq(str(meta.old_content(size = 5)), 'line1')\n"+
+		"        asserts.eq(meta.affected_lines(), ())\n"+
+		"\n"+
+		"        c1 = with_uncommitted[2]\n"+
+		"        asserts.eq(c1.changed_files(), {})\n"+
+		"        asserts.fails(lambda: c1.read_file('a.txt'), 'not found')\n"+
+		"\n"+
+		"    testing.run(\n"+
+		"        _check,\n"+
+		"        files = {'ws.txt': 'workspace\\n'},\n"+
+		"        uncommitted_files = {\n"+
+		"            'a.txt': testing.file(content = 'u1\\nu2\\n', old_content = 'u1\\n'),\n"+
+		"        },\n"+
+		"        commits = [\n"+
+		"            testing.commit(\n"+
+		"                hash = 'c2',\n"+
+		"                message = 'second',\n"+
+		"                files = {\n"+
+		"                    'a.txt': testing.file(\n"+
+		"                        content = 'line1\\nline3\\n',\n"+
+		"                        old_content = 'line1\\nline2\\nline3\\n',\n"+
+		"                    ),\n"+
+		"                    'ctx.txt': testing.file(content = 'context\\n', affected = False),\n"+
+		"                    'del.txt': testing.file(action = 'D'),\n"+
+		"                },\n"+
+		"            ),\n"+
+		"            testing.commit(hash = 'c1', message = 'first'),\n"+
+		"        ],\n"+
+		"    )\n"+
+		"\n"+
+		"def test_old_content():\n"+
+		"    def _check(ctx):\n"+
+		"        f = ctx.scm.affected_files()\n"+
+		"        asserts.eq(str(f['replace.txt'].old_content()), 'a\\nb\\nc\\n')\n"+
+		"        asserts.eq(f['replace.txt'].affected_lines(), ((2, 'b2'), (3, 'b3')))\n"+
+		"        asserts.eq(f['trailing_nl.txt'].affected_lines(), ((2, 'b'),))\n"+
+		"        asserts.eq(f['new.txt'].old_content(), None)\n"+
+		"        unchanged = ctx.scm.all_files()['unchanged.txt']\n"+
+		"        asserts.eq(str(unchanged.old_content()), 'same\\n')\n"+
+		"        asserts.eq(unchanged.affected_lines(), ((1, 'same'), (2, '')))\n"+
+		"        asserts.eq(unchanged.affected_lines(changed_only = True), ())\n"+
+		"\n"+
+		"    testing.run(\n"+
+		"        _check,\n"+
+		"        files = {\n"+
+		"            'replace.txt': testing.file(old_content = 'a\\nb\\nc\\n', content = 'a\\nb2\\nb3\\nc\\n'),\n"+
+		"            'trailing_nl.txt': testing.file(old_content = 'a\\nb\\n', content = 'a\\nb'),\n"+
+		"            'new.txt': 'hi\\n',\n"+
+		"            'unchanged.txt': testing.file(content = 'same\\n', old_content = 'same\\n', affected = False),\n"+
+		"        },\n"+
+		"    )\n"+
+		"    asserts.fails(\n"+
+		"        lambda: testing.file(action = 'A', old_content = 'x'),\n"+
+		"        'cannot be specified when action is \"A\"',\n"+
+		"    )\n"+
+		"\n"+
+		"def test_duplicate_commit_hashes_rejected():\n"+
+		"    asserts.fails(\n"+
+		"        lambda: testing.run(\n"+
+		"            lambda ctx: None,\n"+
+		"            commits = [testing.commit(message = 'a'), testing.commit(message = 'b')],\n"+
+		"        ),\n"+
+		"        'duplicate commit hash',\n"+
+		"    )\n"+
+		"    asserts.fails(\n"+
+		"        lambda: testing.run(\n"+
+		"            lambda ctx: None,\n"+
+		"            commits = [struct(hash = '', message = 'a')],\n"+
+		"        ),\n"+
+		"        'must not be empty',\n"+
+		"    )\n"+
+		"\n"+
+		"def test_subdir_commits_and_uncommitted():\n"+
+		"    def _check(ctx):\n"+
+		"        cs = ctx.scm.commits(include_uncommitted = True)\n"+
+		"        asserts.eq([c.hash for c in cs], ['', 'c1'])\n"+
+		"        asserts.eq(sorted(cs[0].changed_files().keys()), ['u.txt'])\n"+
+		"        asserts.eq(str(cs[0].read_file('u.txt', size = None)), 'uncommitted\\n')\n"+
+		"        asserts.eq(sorted(cs[1].changed_files().keys()), ['f.txt'])\n"+
+		"        asserts.eq(str(cs[1].read_file('f.txt')), 'committed\\n')\n"+
+		"\n"+
+		"    testing.run(\n"+
+		"        _check,\n"+
+		"        subdir = 'sub',\n"+
+		"        files = {'f.txt': 'committed\\n'},\n"+
+		"        uncommitted_files = {'u.txt': 'uncommitted\\n'},\n"+
+		"        commits = [testing.commit(hash = 'c1', files = {'f.txt': 'committed\\n'})],\n"+
+		"    )\n"+
+		"\n"+
+		"def test_fix_preserves_old_content():\n"+
+		"    def _check(ctx):\n"+
+		"        meta = ctx.scm.affected_files()['a.txt']\n"+
+		"        asserts.eq(str(meta.old_content()), 'orig\\n')\n"+
+		"        content = str(ctx.io.read_file('a.txt'))\n"+
+		"        if content.startswith('a'):\n"+
+		"            ctx.emit.finding(\n"+
+		"                level = 'error',\n"+
+		"                message = 'fix a',\n"+
+		"                filepath = 'a.txt',\n"+
+		"                line = 1,\n"+
+		"                col = 1,\n"+
+		"                end_col = 2,\n"+
+		"                replacements = ['b'],\n"+
+		"            )\n"+
+		"        if content.endswith('c\\n'):\n"+
+		"            ctx.emit.finding(\n"+
+		"                level = 'error',\n"+
+		"                message = 'fix c',\n"+
+		"                filepath = 'a.txt',\n"+
+		"                line = 1,\n"+
+		"                col = 3,\n"+
+		"                end_col = 4,\n"+
+		"                replacements = ['d'],\n"+
+		"            )\n"+
+		"\n"+
+		"    res = testing.run(\n"+
+		"        _check,\n"+
+		"        files = {'a.txt': testing.file(content = 'a c\\n', old_content = 'orig\\n')},\n"+
+		"    )\n"+
+		"    asserts.eq(res.files['a.txt'], 'b d\\n')\n"+
+		"\n"+
+		"def test_commit_equality_and_is_merge():\n"+
+		"    def _check(ctx):\n"+
+		"        asserts.eq(ctx.scm.commits(), ctx.scm.commits())\n"+
+		"        with_uncommitted = ctx.scm.commits(include_uncommitted = True)\n"+
+		"        asserts.eq(with_uncommitted[1:], ctx.scm.commits())\n"+
+		"        asserts.true(with_uncommitted[1] in ctx.scm.commits())\n"+
+		"        asserts.eq([c.is_merge for c in with_uncommitted], [False, True, False])\n"+
+		"\n"+
+		"    files_dict = {'a.txt': 'v1\\n'}\n"+
+		"    c1 = testing.commit(hash = 'c1', files = files_dict, is_merge = True)\n"+
+		"    # Caller's files dict must not be frozen by testing.commit().\n"+
+		"    files_dict['b.txt'] = 'v2\\n'\n"+
+		"    c2 = testing.commit(hash = 'c2', files = files_dict)\n"+
+		"    asserts.fails(\n"+
+		"        lambda: testing.commit(hash = 'bad', files = {'../escape': 'x'}),\n"+
+		"        'invalid relative path',\n"+
+		"    )\n"+
+		"    testing.run(\n"+
+		"        _check,\n"+
+		"        files = {'a.txt': 'v1\\n'},\n"+
+		"        uncommitted_files = {'u.txt': 'dirty\\n'},\n"+
+		"        commits = [c1, c2],\n"+
+		"    )\n"+
+		"\n"+
+		"def test_old_content_disables_autojunk():\n"+
+		"    old = 'x\\n' * 200\n"+
+		"    new = 'y\\n' + ('x\\n' * 200)\n"+
+		"    def _check(ctx):\n"+
+		"        meta = ctx.scm.affected_files()['big.txt']\n"+
+		"        asserts.eq(meta.affected_lines(changed_only = True), ((1, 'y'),))\n"+
+		"\n"+
+		"    testing.run(\n"+
+		"        _check,\n"+
+		"        files = {'big.txt': testing.file(content = new, old_content = old)},\n"+
+		"    )\n"+
+		"\n"+
+		"def test_fix_updates_uncommitted_files_on_rerun():\n"+
+		"    def _check(ctx):\n"+
+		"        c = ctx.scm.commits(include_uncommitted = True)[0]\n"+
+		"        meta = c.changed_files()['a.txt']\n"+
+		"        asserts.eq(str(meta.old_content()), 'orig\\n')\n"+
+		"        content = str(c.read_file('a.txt'))\n"+
+		"        if content.startswith('a'):\n"+
+		"            ctx.emit.finding(\n"+
+		"                level = 'error',\n"+
+		"                message = 'fix a',\n"+
+		"                filepath = 'a.txt',\n"+
+		"                line = 1,\n"+
+		"                col = 1,\n"+
+		"                end_col = 2,\n"+
+		"                replacements = ['b'],\n"+
+		"            )\n"+
+		"        if content.endswith('c\\n'):\n"+
+		"            ctx.emit.finding(\n"+
+		"                level = 'error',\n"+
+		"                message = 'fix c',\n"+
+		"                filepath = 'a.txt',\n"+
+		"                line = 1,\n"+
+		"                col = 3,\n"+
+		"                end_col = 4,\n"+
+		"                replacements = ['d'],\n"+
+		"            )\n"+
+		"\n"+
+		"    res = testing.run(\n"+
+		"        _check,\n"+
+		"        files = {'a.txt': testing.file(content = 'a c\\n', old_content = 'orig\\n')},\n"+
+		"        uncommitted_files = {'a.txt': testing.file(content = 'a c\\n', old_content = 'orig\\n')},\n"+
+		"    )\n"+
+		"    asserts.eq(res.files['a.txt'], 'b d\\n')\n")
+
+	rep := &capturingTestReporter{}
+	if err := RunTests(t.Context(), &Options{Dir: root, TestReporter: rep}); err != nil {
+		t.Fatalf("RunTests failed: %s (results: %+v)", err, rep.results)
+	}
+	if len(rep.results) != 8 {
+		t.Fatalf("expected 8 test results, got %d: %+v", len(rep.results), rep.results)
+	}
+}

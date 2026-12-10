@@ -200,11 +200,7 @@ func readFileImpl(name string, max int64) ([]byte, error) {
 	if max > 0 && size > max {
 		size = max
 	}
-	if uintSize := 32 << (^uint(0) >> 63); uintSize == 32 {
-		if hardMax := int64(128 * 1024 * 1024); size > hardMax {
-			size = hardMax
-		}
-	} else if hardMax := int64(4 * 1024 * 1024 * 1024); size > hardMax {
+	if hardMax := defaultMaxReadSize(); size > hardMax {
 		size = hardMax
 	}
 	for data := make([]byte, 0, int(size)); ; {
@@ -219,18 +215,49 @@ func readFileImpl(name string, max int64) ([]byte, error) {
 	}
 }
 
-// absPath makes a source-relative path absolute, validating it along the way.
-func absPath(rel, rootDir string) (string, error) {
-	if strings.Contains(rel, "\\") {
-		return "", errors.New("use POSIX style path")
+// defaultMaxReadSize returns the hard upper bound on bytes read by read_file:
+// 128 MiB on 32-bit platforms and 4 GiB on 64-bit platforms.
+func defaultMaxReadSize() int64 {
+	if uintSize := 32 << (^uint(0) >> 63); uintSize == 32 {
+		return 128 * 1024 * 1024
 	}
-	// Package path use POSIX style even on Windows, unlike path/filepath.
+	return 4 * 1024 * 1024 * 1024
+}
+
+// clampReadSize returns the effective byte limit for read_file given a
+// user-supplied size (0 means unlimited up to defaultMaxReadSize).
+func clampReadSize(max int64) int64 {
+	hardMax := defaultMaxReadSize()
+	if max > 0 && max < hardMax {
+		return max
+	}
+	return hardMax
+}
+
+// validateRelPath validates a source-relative POSIX path without resolving it
+// against a filesystem root.
+func validateRelPath(rel string) error {
+	if strings.Contains(rel, "\\") {
+		return errors.New("use POSIX style path")
+	}
+	// Package path uses POSIX style even on Windows, unlike path/filepath.
 	if path.IsAbs(rel) {
-		return "", errors.New("do not use absolute path")
+		return errors.New("do not use absolute path")
 	}
 	// This is overly zealous. Revisit if it is too much.
 	if path.Clean(rel) != rel {
-		return "", errors.New("pass cleaned path")
+		return errors.New("pass cleaned path")
+	}
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return errors.New("cannot escape root")
+	}
+	return nil
+}
+
+// absPath makes a source-relative path absolute, validating it along the way.
+func absPath(rel, rootDir string) (string, error) {
+	if err := validateRelPath(rel); err != nil {
+		return "", err
 	}
 	pathParts := append([]string{rootDir}, strings.Split(rel, "/")...)
 	res := path.Join(pathParts...)

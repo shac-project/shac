@@ -302,7 +302,7 @@ shac.register_check(cb)
 
 * **level**: One of "notice", "warning" or "error".
 * **message**: Message of the finding.
-* **commit**: The commit object (from `ctx.scm.commits()`) this finding applies to.
+* **commit**: The commit object (from `ctx.scm.commits()`) this finding applies to. Cannot be the synthetic uncommitted-changes commit returned by `ctx.scm.commits(include_uncommitted = True)`.
 * **line**: (optional) Line where the finding should start. 1 based.
 * **col**: (optional) Column where the finding should start, as a 1-based byte offset.
 * **end_line**: (optional) Line where the finding should end if it represents a span, inclusive. 1 based.
@@ -620,8 +620,9 @@ shac.register_check(new_todos)
 
 ### Returns
 
-A map of {path: struct()} where the struct has a string field `action`
-and a function `affected_lines(changed_only = False)`.
+A map of {path: struct()} where the struct has a string field `action`,
+a function `affected_lines(changed_only = False)`, and a function
+`old_content(size = None)`.
 
 The `action` field's value is a single letter corresponding to the
 `--diff-filter` representation of the action per
@@ -643,6 +644,13 @@ files are compared against the file they were renamed or copied from,
 so only the lines that changed are included. `changed_only` has no
 effect outside of a git checkout or with --stdin, where every line is
 considered changed.
+
+`old_content(size = None)` returns the file's contents at the comparison
+base as `bytes` (following renamed/copied files to their source path), or
+`None` if the file did not exist at the comparison base (e.g. newly added
+or untracked files, git-ignored files passed on the command line, `--stdin`,
+or outside of a git checkout). `size` enforces the same truncation limits
+as `ctx.io.read_file()` and accepts `None`.
 
 ## ctx.scm.all_files
 
@@ -671,8 +679,9 @@ shac.register_check(all_todos)
 
 ### Returns
 
-A map of {path: struct()} where the struct has a string field `action`
-and a function `affected_lines(changed_only = False)`.
+A map of {path: struct()} where the struct has a string field `action`,
+a function `affected_lines(changed_only = False)`, and a function
+`old_content(size = None)`.
 
 The `action` field's value is a single letter corresponding to the
 `--diff-filter` representation of the action per
@@ -681,11 +690,17 @@ Untracked files have action "A". In a git checkout, files that weren't
 modified relative to upstream have an empty action, e.g. unmodified
 files returned with --all or passed explicitly on the command line.
 
-See ctx.scm.affected_files() for details about `affected_lines()`.
+See ctx.scm.affected_files() for details about `affected_lines()` and
+`old_content()`.
 
 ## ctx.scm.commits
 
 Returns the list of commits since the upstream (auto-detected, or set with `--diff-base`).
+
+Most checks should use `ctx.scm.affected_files()` to inspect the current
+workspace state. Only per-commit invariant checks (such as commit message
+linters or checks that enforce invariants on every commit in a stack)
+should inspect individual commits with `commit.changed_files()`.
 
 ### Example
 
@@ -703,12 +718,40 @@ def check_commit_messages(ctx):
 shac.register_check(check_commit_messages)
 ```
 
+### Arguments
+
+* **include_uncommitted**: (optional) If True and running in a git repository with uncommitted changes (`HEAD..working_tree`, including untracked files unless `--no-untracked` is passed), prepends a synthetic commit with `hash = ""` and `message = ""` representing the uncommitted changes. No synthetic commit is prepended when the working tree is clean or outside of a git repository. The synthetic commit cannot be passed to `ctx.emit.commit_message_finding()`.
 
 ### Returns
 
-A tuple of structs, each with `hash` (str) and `message` (str) fields.
-The commits are returned in reverse chronological order (newest first).
-Note: if running shac in a subdirectory, this still returns all commits in the repository range.
+A tuple of structs, in reverse chronological order (newest first), each
+with:
+- `hash`: Commit hash string (empty string for the synthetic uncommitted
+  changes commit).
+- `message`: Commit message string (empty string for the synthetic
+  uncommitted changes commit).
+- `is_merge`: True if this is a merge commit (more than one parent),
+  False otherwise (including for the synthetic uncommitted changes
+  commit).
+- `changed_files(glob = None, include_deleted = False, include_symlinks = False)`:
+  Returns a frozen dict of `{path: file_meta}` scoped strictly to that
+  commit relative to its parent (or `HEAD..working_tree` for the
+  synthetic uncommitted commit). Merge commits use combined diff
+  semantics so unchanged files from merged upstream branches are not
+  blamed; `affected_lines()` and `old_content()` on those files compare
+  against the first parent. Results respect `shac.textproto` `ignore`
+  patterns and nested `shac.star` subdirectories, and are independent of
+  `--all` and explicit CLI file arguments.
+- `read_file(filepath, size = None)`: Returns the file contents at that
+  commit as `bytes` (or from disk for the synthetic uncommitted commit).
+  `filepath` must be a clean, relative POSIX path within the repository
+  (unlike `ctx.io.read_file()`, absolute paths are not accepted). `size`
+  enforces the same truncation limits as `ctx.io.read_file()` and accepts
+  `None`.
+
+Note: if running shac in a subdirectory, this still returns all commits in
+the repository range, while each commit's `changed_files()` and
+`read_file()` are scoped to the subdirectory.
 
 ## ctx.vars
 
@@ -1222,12 +1265,14 @@ def test_commit_msg_missing_bug():
 
 ### Arguments
 
-* **hash**: (optional) Commit hash string.
+* **hash**: (optional) Non-empty commit hash string. Must be unique across all commits passed to testing.run(commits = [...]).
 * **message**: (optional) Commit message string.
+* **files**: (optional) Dict mapping file paths to string contents or testing.file() specs representing files at this commit. Files with affected = True (the default) are returned by commit.changed_files(); all non-deleted files are readable via commit.read_file().
+* **is_merge**: (optional) Whether commit.is_merge is True. Defaults to False.
 
 ### Returns
 
-A commit struct with hash and message attributes.
+A commit struct with hash, message, files, and is_merge attributes.
 
 ## testing.exec_mock
 
@@ -1361,8 +1406,9 @@ def test_no_tabs_only_checks_affected_lines():
 
 * **content**: (optional) File contents as a string. Defaults to "".
 * **action**: (optional) SCM action code (e.g. "A", "M", "D", or "" for an unmodified file included via --all or explicit file arguments). Defaults to "M".
-* **affected_lines**: (optional) Sequence of (line_num, text) pairs or dict of {line_num: text} overriding meta.affected_lines(). If None, affected_lines() is computed from content.
+* **affected_lines**: (optional) Sequence of (line_num, text) pairs or dict of {line_num: text} overriding meta.affected_lines(). If None, affected_lines() is computed from old_content (if set) or content.
 * **affected**: (optional) Whether the file is included in ctx.scm.affected_files(). Defaults to True. Like unmodified files in a git checkout, unaffected files that aren't deleted have an empty action and, unless affected_lines is set, no lines from affected_lines(changed_only = True).
+* **old_content**: (optional) Previous file contents as a string. When set, meta.old_content() returns it as bytes and (unless affected_lines is set) meta.affected_lines() is computed by diffing old_content against content.
 
 ### Returns
 
@@ -1444,6 +1490,7 @@ def test_no_tabs():
 * **exec_mocks**: (optional) Sequence of testing.exec_mock() specs intercepting ctx.os.exec() calls. Unmatched commands execute in the real sandbox, with the same access to the repository as they have under shac check (including write access if shac.textproto sets writable_root).
 * **args**: (optional) Dict of keyword arguments to bind to the check via with_args().
 * **subdir**: (optional) Relative subdirectory within the repository root to scope the check run to, matching the behavior of nested shac.star entrypoints. When set, ctx.scm.root points to this subdirectory, and all paths are relative to it rather than to the repository root: the keys of files, the filepath of each finding, and the keys of the result's files. For example, with subdir = "build", pass files = {"BUILD.gn": ...} to create //build/BUILD.gn, and expect findings for it to have filepath = "BUILD.gn".
+* **uncommitted_files**: (optional) Dict mapping file paths (relative to subdir, if set) to string contents or testing.file() specs representing uncommitted working-tree changes. When at least one entry has affected = True (the default), ctx.scm.commits(include_uncommitted = True) prepends a synthetic commit with hash = "" and message = "" exposing these files. This only populates ctx.scm.commits(); pass files to populate ctx.scm.all_files(), ctx.scm.affected_files(), and disk.
 
 ### Returns
 

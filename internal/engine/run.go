@@ -1048,11 +1048,12 @@ type shacState struct {
 	// complete the serial part, after which execution becomes concurrent.
 	doneLoading bool
 
-	mu            sync.Mutex
-	printCalled   bool
-	tmpdirIndex   int
-	scmFilesMu    sync.Mutex
-	scmFilesCache map[scmFilesCacheKey]*scmFilesCacheEntry
+	mu              sync.Mutex
+	printCalled     bool
+	tmpdirIndex     int
+	scmFilesMu      sync.Mutex
+	scmFilesCache   map[scmFilesCacheKey]*scmFilesCacheEntry
+	scmCommitsCache map[string]starlark.Value
 }
 
 // ctxShacState pulls out *runState from the context.

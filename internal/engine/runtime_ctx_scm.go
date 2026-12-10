@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
@@ -53,13 +54,76 @@ type commitRef struct {
 type scmCommit struct {
 	hash    string
 	message string
+	isMerge bool
 }
 
 func (c *scmCommit) getMetadata() starlark.Value {
-	return toValue("commit", starlark.StringDict{
-		"hash":    starlark.String(c.hash),
-		"message": starlark.String(c.message),
+	hash := c.hash
+	// Make sure to update //doc/stdlib.star whenever this function is modified.
+	val := toValue("commit", starlark.StringDict{
+		"hash":     starlark.String(c.hash),
+		"message":  starlark.String(c.message),
+		"is_merge": starlark.Bool(c.isMerge),
+		"changed_files": newBuiltin("changed_files", func(ctx context.Context, s *shacState, name string, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			var argglob starlark.Value
+			var argincludeDeleted starlark.Bool
+			var argincludeSymlinks starlark.Bool
+			if err := starlark.UnpackArgs(name, args, kwargs,
+				"glob??", &argglob,
+				"include_deleted?", &argincludeDeleted,
+				"include_symlinks?", &argincludeSymlinks,
+			); err != nil {
+				return nil, err
+			}
+			patterns, hasGlob, _, err := parseGlobPatterns(argglob)
+			if err != nil {
+				return nil, err
+			}
+			filter := fileFilter{
+				includeDeleted:  bool(argincludeDeleted),
+				includeSymlinks: bool(argincludeSymlinks),
+			}
+			files, err := s.scm.commitChangedFiles(ctx, hash, filter)
+			if err != nil {
+				return nil, err
+			}
+			if hasGlob {
+				files = filterFilesByGlob(files, patterns)
+			}
+			return ctxScmFilesReturnValue(files), nil
+		}),
+		"read_file": newBuiltin("read_file", func(ctx context.Context, s *shacState, name string, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			var argfilepath starlark.String
+			var argsize starlark.Int
+			if err := starlark.UnpackArgs(name, args, kwargs,
+				"filepath", &argfilepath,
+				"size??", &argsize,
+			); err != nil {
+				return nil, err
+			}
+			size, ok := argsize.Int64()
+			if !ok {
+				return nil, fmt.Errorf("for parameter \"size\": %s is an invalid size", argsize)
+			}
+			relPath := string(argfilepath)
+			if err := validateRelPath(relPath); err != nil {
+				return nil, fmt.Errorf("for parameter \"filepath\": %s %w", argfilepath, err)
+			}
+			if relPath == "." {
+				return nil, fmt.Errorf("for parameter \"filepath\": %s is a directory", argfilepath)
+			}
+			b, err := s.scm.commitReadFile(ctx, hash, relPath, size)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil, fmt.Errorf("for parameter \"filepath\": %s not found", argfilepath)
+				}
+				return nil, fmt.Errorf("for parameter \"filepath\": %s %w", argfilepath, err)
+			}
+			return starlark.Bytes(unsafeString(b)), nil
+		}),
 	})
+	val.Freeze()
+	return val
 }
 
 type file interface {
@@ -82,6 +146,11 @@ type fileImpl struct {
 	// src is the path the file was renamed or copied from, POSIX style, if
 	// the action is "R" or "C".
 	src string
+	// commitHash, if non-empty, scopes diffs to this specific commit vs. its
+	// parent. If uncommittedOnly is true, diffs are scoped to HEAD..working_tree.
+	commitHash      string
+	uncommittedOnly bool
+	isSymlink       bool
 
 	// Mutable. Lazy loaded.
 	mu               sync.Mutex
@@ -124,6 +193,24 @@ func (f *fileImpl) getMetadata() starlark.Value {
 					return nil, err
 				}
 				return f.affectedLines(ctx, s, bool(changedOnly))
+			}),
+			"old_content": newBuiltin("old_content", func(ctx context.Context, s *shacState, name string, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+				var argsize starlark.Int
+				if err := starlark.UnpackArgs(name, args, kwargs, "size??", &argsize); err != nil {
+					return nil, err
+				}
+				size, ok := argsize.Int64()
+				if !ok {
+					return nil, fmt.Errorf("for parameter \"size\": %s is an invalid size", argsize)
+				}
+				b, found, err := s.scm.oldContent(ctx, f, size)
+				if err != nil {
+					return nil, err
+				}
+				if !found {
+					return starlark.None, nil
+				}
+				return starlark.Bytes(unsafeString(b)), nil
 			}),
 		})
 		// Freeze the metadata immediately after creation while holding the
@@ -183,7 +270,26 @@ type scmCheckout interface {
 	// in the file that checks should consider. If changedOnly is true, only lines
 	// added or modified relative to upstream are returned, even with --all.
 	affectedLines(ctx context.Context, f file, changedOnly bool) (starlark.Value, error)
-	commits(ctx context.Context) ([]scmCommit, error)
+
+	// oldContent returns the file's contents at the comparison base (following
+	// renames/copies to their source path), truncated to maxSize bytes if
+	// maxSize > 0. found is false if the file did not exist at the comparison
+	// base.
+	oldContent(ctx context.Context, f file, maxSize int64) (content []byte, found bool, err error)
+
+	// commits returns commits in reverse chronological order. If
+	// includeUncommitted is true and there are uncommitted changes in a git
+	// repository, a synthetic commit with empty hash and message is prepended.
+	commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error)
+
+	// commitChangedFiles returns files changed in the specified commit (or
+	// uncommitted changes relative to HEAD when hash is "").
+	commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error)
+
+	// commitReadFile returns the contents of relPath (relative to this SCM's
+	// root) at the specified commit (or on disk when hash is ""), truncated to
+	// maxSize bytes if maxSize > 0.
+	commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error)
 }
 
 // filteredSCM is an scmCheckout that filters files based on a
@@ -210,8 +316,44 @@ func (f *filteredSCM) affectedLines(ctx context.Context, fi file, changedOnly bo
 	return f.scm.affectedLines(ctx, fi, changedOnly)
 }
 
-func (f *filteredSCM) commits(ctx context.Context) ([]scmCommit, error) {
-	return f.scm.commits(ctx)
+func (f *filteredSCM) oldContent(ctx context.Context, fi file, maxSize int64) ([]byte, bool, error) {
+	return f.scm.oldContent(ctx, fi, maxSize)
+}
+
+func stripEmptyUncommittedCommit(ctx context.Context, scm scmCheckout, commits []scmCommit) ([]scmCommit, error) {
+	if len(commits) == 0 || commits[0].hash != "" {
+		return commits, nil
+	}
+	files, err := scm.commitChangedFiles(ctx, "", fileFilter{includeDeleted: true, includeSymlinks: true})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return commits[1:], nil
+	}
+	return commits, nil
+}
+
+func (f *filteredSCM) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
+	commits, err := f.scm.commits(ctx, includeUncommitted)
+	if err != nil {
+		return nil, err
+	}
+	if includeUncommitted {
+		return stripEmptyUncommittedCommit(ctx, f, commits)
+	}
+	return commits, nil
+}
+
+func (f *filteredSCM) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	files, err := f.scm.commitChangedFiles(ctx, hash, filter)
+	// Per-commit inspection is independent of explicit CLI file arguments, so
+	// do not consult f.exemptPaths here.
+	return f.filterIgnored(files), err
+}
+
+func (f *filteredSCM) commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error) {
+	return f.scm.commitReadFile(ctx, hash, relPath, maxSize)
 }
 
 func (f *filteredSCM) shacFileDirs(ctx context.Context, basename string) ([]string, error) {
@@ -259,6 +401,17 @@ func (f *filteredSCM) filter(files []file) []file {
 	for _, fi := range files {
 		p := fi.rootedpath()
 		if matchesPathSpecs(f.exemptPaths, p) || !f.matcher.Match(strings.Split(p, "/"), false) {
+			res = append(res, fi)
+		}
+	}
+	return res
+}
+
+func (f *filteredSCM) filterIgnored(files []file) []file {
+	res := make([]file, 0, len(files))
+	for _, fi := range files {
+		p := fi.rootedpath()
+		if !f.matcher.Match(strings.Split(p, "/"), false) {
 			res = append(res, fi)
 		}
 	}
@@ -339,8 +492,20 @@ func (s *inMemoryFile) affectedLines(ctx context.Context, f file, changedOnly bo
 	return affectedLinesWholeBytes(s.data)
 }
 
-func (s *inMemoryFile) commits(ctx context.Context) ([]scmCommit, error) {
+func (s *inMemoryFile) oldContent(ctx context.Context, f file, maxSize int64) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (s *inMemoryFile) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
 	return nil, nil
+}
+
+func (s *inMemoryFile) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	return nil, nil
+}
+
+func (s *inMemoryFile) commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error) {
+	return nil, fs.ErrNotExist
 }
 
 // specifiedFilesOnly is an scm that filters affected files to a specified set
@@ -403,8 +568,20 @@ func (s *specifiedFilesOnly) affectedLines(ctx context.Context, f file, changedO
 	return s.base.affectedLines(ctx, f, changedOnly)
 }
 
-func (s *specifiedFilesOnly) commits(ctx context.Context) ([]scmCommit, error) {
-	return s.base.commits(ctx)
+func (s *specifiedFilesOnly) oldContent(ctx context.Context, f file, maxSize int64) ([]byte, bool, error) {
+	return s.base.oldContent(ctx, f, maxSize)
+}
+
+func (s *specifiedFilesOnly) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
+	return s.base.commits(ctx, includeUncommitted)
+}
+
+func (s *specifiedFilesOnly) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	return s.base.commitChangedFiles(ctx, hash, filter)
+}
+
+func (s *specifiedFilesOnly) commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error) {
+	return s.base.commitReadFile(ctx, hash, relPath, maxSize)
 }
 
 // shacFileDirs returns all directories containing shac.star files that apply to
@@ -551,8 +728,28 @@ func (s *subdirSCM) affectedLines(ctx context.Context, f file, changedOnly bool)
 	return s.s.affectedLines(ctx, f, changedOnly)
 }
 
-func (s *subdirSCM) commits(ctx context.Context) ([]scmCommit, error) {
-	return s.s.commits(ctx)
+func (s *subdirSCM) oldContent(ctx context.Context, f file, maxSize int64) ([]byte, bool, error) {
+	return s.s.oldContent(ctx, f, maxSize)
+}
+
+func (s *subdirSCM) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
+	commits, err := s.s.commits(ctx, includeUncommitted)
+	if err != nil {
+		return nil, err
+	}
+	if includeUncommitted {
+		return stripEmptyUncommittedCommit(ctx, s, commits)
+	}
+	return commits, nil
+}
+
+func (s *subdirSCM) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	files, err := s.s.commitChangedFiles(ctx, hash, filter)
+	return s.filterFiles(files), err
+}
+
+func (s *subdirSCM) commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error) {
+	return s.s.commitReadFile(ctx, hash, s.subdir+relPath, maxSize)
 }
 
 // Git support.
@@ -606,17 +803,28 @@ func getSCM(ctx context.Context, root string, allFiles bool, ignoreUntracked boo
 	return &rawTree{root: root}, nil
 }
 
+type commitFilesCacheKey struct {
+	hash   string
+	filter fileFilter
+}
+
+type commitsCacheEntry struct {
+	ready bool
+	val   []scmCommit
+	err   error
+}
+
 // cachingSCM wraps any other scmCheckout and memoizes return values.
 type cachingSCM struct {
 	scm scmCheckout
 
 	mu sync.Mutex
 	// Mutable. Lazy loaded.
-	affected      map[fileFilter][]file
-	all           map[fileFilter][]file
-	commitsVal    []scmCommit
-	commitsLoaded bool
-	commitsErr    error
+	affected                  map[fileFilter][]file
+	all                       map[fileFilter][]file
+	commitFiles               map[commitFilesCacheKey][]file
+	commitsWithUncommitted    commitsCacheEntry
+	commitsWithoutUncommitted commitsCacheEntry
 }
 
 var _ overridesShacFileDirs = (*cachingSCM)(nil)
@@ -651,14 +859,54 @@ func (c *cachingSCM) affectedLines(ctx context.Context, fi file, changedOnly boo
 	return c.scm.affectedLines(ctx, fi, changedOnly)
 }
 
-func (c *cachingSCM) commits(ctx context.Context) ([]scmCommit, error) {
+func (c *cachingSCM) oldContent(ctx context.Context, fi file, maxSize int64) ([]byte, bool, error) {
+	return c.scm.oldContent(ctx, fi, maxSize)
+}
+
+func (c *cachingSCM) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.commitsLoaded {
-		c.commitsVal, c.commitsErr = c.scm.commits(ctx)
-		c.commitsLoaded = true
+	entry := &c.commitsWithoutUncommitted
+	if includeUncommitted {
+		entry = &c.commitsWithUncommitted
 	}
-	return c.commitsVal, c.commitsErr
+	if !entry.ready {
+		if !includeUncommitted && c.commitsWithUncommitted.ready && c.commitsWithUncommitted.err == nil {
+			withUncommitted := c.commitsWithUncommitted.val
+			if len(withUncommitted) > 0 && withUncommitted[0].hash == "" {
+				entry.val = withUncommitted[1:]
+			} else {
+				entry.val = withUncommitted
+			}
+			entry.ready = true
+			return entry.val, nil
+		}
+		entry.val, entry.err = c.scm.commits(ctx, includeUncommitted)
+		entry.ready = true
+	}
+	return entry.val, entry.err
+}
+
+func (c *cachingSCM) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.commitFiles == nil {
+		c.commitFiles = make(map[commitFilesCacheKey][]file)
+	}
+	key := commitFilesCacheKey{hash: hash, filter: filter}
+	if files, ok := c.commitFiles[key]; ok {
+		return files, nil
+	}
+	files, err := c.scm.commitChangedFiles(ctx, hash, filter)
+	if err != nil {
+		return nil, err
+	}
+	c.commitFiles[key] = files
+	return files, nil
+}
+
+func (c *cachingSCM) commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error) {
+	return c.scm.commitReadFile(ctx, hash, relPath, maxSize)
 }
 
 func (c *cachingSCM) shacFileDirs(ctx context.Context, basename string) ([]string, error) {
@@ -705,8 +953,12 @@ type gitCheckout struct {
 	// upstream.hash is git's empty tree rather than a commit.
 	upstreamIsEmptyTree bool
 
-	mu  sync.Mutex
-	err error // save error.
+	mu               sync.Mutex
+	err              error // save error.
+	emptyTree        string
+	commitParents    map[string][]string
+	uncommittedAll   []file
+	uncommittedReady bool
 }
 
 func (g *gitCheckout) init(ctx context.Context) error {
@@ -912,7 +1164,7 @@ func (g *gitCheckout) affectedFiles(ctx context.Context, filter fileFilter) ([]f
 	if !g.ignoreUntracked {
 		// Untracked files are always considered affected (as long as they're not
 		// ignored).
-		untracked, err := g.untrackedFiles(ctx, filter)
+		untracked, err := g.untrackedFiles(ctx, filter, false)
 		if err != nil {
 			return nil, err
 		}
@@ -947,15 +1199,18 @@ func (g *gitCheckout) filterTrackedPaths(ctx context.Context, candidates []strin
 	return tracked, nil
 }
 
-func (g *gitCheckout) untrackedFiles(ctx context.Context, filter fileFilter) ([]file, error) {
+func (g *gitCheckout) untrackedFiles(ctx context.Context, filter fileFilter, uncommittedOnly bool) ([]file, error) {
 	var modified []file
-	o := g.run(ctx, "ls-files", "-z", "--others", "--exclude-standard")
+	o, err := runGitCmdRaw(ctx, g.checkoutRoot, 0, "ls-files", "-z", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
 	var items []string
 	if len(o) > 0 {
-		items = strings.Split(o[:len(o)-1], "\x00")
+		items = strings.Split(string(o[:len(o)-1]), "\x00")
 	}
-	for _, path := range items {
-		absPath := filepath.Join(g.checkoutRoot, path)
+	for _, p := range items {
+		absPath := filepath.Join(g.checkoutRoot, p)
 		fi, err := os.Lstat(absPath)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -967,7 +1222,7 @@ func (g *gitCheckout) untrackedFiles(ctx context.Context, filter fileFilter) ([]
 		if fi.Mode()&os.ModeSymlink != 0 {
 			gitMode = gitModeSymlink
 		}
-		inc, err := g.shouldIncludeFile(filter, path, "A", gitMode)
+		inc, err := g.shouldIncludeFile(filter, p, "A", gitMode, true)
 		if err != nil {
 			return nil, err
 		}
@@ -975,12 +1230,17 @@ func (g *gitCheckout) untrackedFiles(ctx context.Context, filter fileFilter) ([]
 			continue
 		}
 
-		modified = append(modified, &fileImpl{a: "A", path: filepath.ToSlash(path)})
+		modified = append(modified, &fileImpl{
+			a:               "A",
+			path:            filepath.ToSlash(p),
+			uncommittedOnly: uncommittedOnly,
+			isSymlink:       gitMode == gitModeSymlink,
+		})
 	}
 	return modified, nil
 }
 
-func (g *gitCheckout) shouldIncludeFile(filter fileFilter, path string, action string, gitMode string) (bool, error) {
+func (g *gitCheckout) shouldIncludeFile(filter fileFilter, p string, action string, gitMode string, checkDiskSymlink bool) (bool, error) {
 	if gitMode == gitModeSubmodule {
 		return false, nil
 	}
@@ -991,12 +1251,12 @@ func (g *gitCheckout) shouldIncludeFile(filter fileFilter, path string, action s
 		if !filter.includeSymlinks {
 			return false, nil
 		}
-		// For deleted files, we can't check if it was a symlink to a directory.
-		// We'll include it, assuming it was a symlink to a file.
-		if action != "D" {
-			fi, err := os.Stat(filepath.Join(g.checkoutRoot, path))
-			if errors.Is(err, fs.ErrNotExist) {
-				return false, nil // Dangling symlink
+		// For deleted files or historical commits, we can't check on disk
+		// whether the symlink points to a directory, so assume it's a file.
+		if action != "D" && checkDiskSymlink {
+			fi, err := os.Stat(filepath.Join(g.checkoutRoot, p))
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+				return false, nil // Dangling symlink, non-dir parent, or symlink loop
 			} else if err != nil {
 				return false, err
 			}
@@ -1009,10 +1269,23 @@ func (g *gitCheckout) shouldIncludeFile(filter fileFilter, path string, action s
 }
 
 func (g *gitCheckout) affectedTrackedFiles(ctx context.Context, filter fileFilter) []file {
+	o := g.run(ctx, "diff", "--raw", "-z", "-C", g.upstream.hash)
+	if g.err != nil {
+		return nil
+	}
+	modified, err := g.parseRawDiff(o, filter, "", false, true)
+	if err != nil {
+		g.err = err
+		return nil
+	}
+	return modified
+}
+
+func (g *gitCheckout) parseRawDiff(o string, filter fileFilter, commitHash string, uncommittedOnly bool, checkDiskSymlink bool) ([]file, error) {
 	var modified []file
-	// Each line has a variable number of NUL character, so process one at a time.
-	for o := g.run(ctx, "diff", "--raw", "-z", "-C", g.upstream.hash); len(o) != 0; {
-		var action, path, srcPath string
+	// Each entry has a variable number of NUL characters, so process one at a time.
+	for len(o) != 0 {
+		var action, p, srcPath string
 		var dstMode string
 		var srcMode string
 		if i := strings.IndexByte(o, 0); i != -1 {
@@ -1021,36 +1294,35 @@ func (g *gitCheckout) affectedTrackedFiles(ctx context.Context, filter fileFilte
 
 			parts := strings.Fields(meta)
 			if len(parts) < 5 {
-				g.err = fmt.Errorf("invalid git diff --raw output: %q", meta)
-				break
+				return nil, fmt.Errorf("invalid git diff --raw output: %q", meta)
 			}
 			srcMode = parts[0][1:] // Remove leading ':'
 			dstMode = parts[1]
 			action = parts[4][:1]
 
 			if i = strings.IndexByte(o, 0); i != -1 {
-				path = o[:i]
+				p = o[:i]
 				o = o[i+1:]
 
 				if action == "C" || action == "R" {
 					if i = strings.IndexByte(o, 0); i != -1 {
-						srcPath = path
-						path = o[:i]
+						srcPath = p
+						p = o[:i]
 						o = o[i+1:]
 					} else {
-						path = ""
+						p = ""
 					}
 				}
 			}
 		}
-		if path == "" {
+		if p == "" {
 			// `git diff` output will sometimes include newline-separated
 			// non-fatal warnings at the end, e.g. if the number of renamed
 			// files in the diff exceeds the `diff.renameLimit` config var.
 			// If we encounter such a warning, we assume it's at the end of the
 			// diff output.
 			if !strings.HasPrefix(o, "warning:") {
-				g.err = fmt.Errorf("missing trailing NUL character from git diff --raw -z -C %s", g.upstream.hash)
+				return nil, fmt.Errorf("missing trailing NUL character from git diff --raw -z -C")
 			}
 			break
 		}
@@ -1062,16 +1334,67 @@ func (g *gitCheckout) affectedTrackedFiles(ctx context.Context, filter fileFilte
 			gitMode = dstMode
 		}
 
-		inc, err := g.shouldIncludeFile(filter, path, action, gitMode)
+		inc, err := g.shouldIncludeFile(filter, p, action, gitMode, checkDiskSymlink)
 		if err != nil {
-			g.err = err
-			break
+			return nil, err
 		}
 		if inc {
-			modified = append(modified, &fileImpl{a: action, path: filepath.ToSlash(path), src: filepath.ToSlash(srcPath)})
+			modified = append(modified, &fileImpl{
+				a:               action,
+				path:            filepath.ToSlash(p),
+				src:             filepath.ToSlash(srcPath),
+				commitHash:      commitHash,
+				uncommittedOnly: uncommittedOnly,
+				isSymlink:       gitMode == gitModeSymlink,
+			})
 		}
 	}
-	return modified
+	return modified, nil
+}
+
+func (g *gitCheckout) parseCombinedRawDiff(o string, filter fileFilter, commitHash string, numParents int) ([]file, error) {
+	colons := strings.Repeat(":", numParents)
+	var modified []file
+	for len(o) != 0 {
+		i := strings.IndexByte(o, 0)
+		if i == -1 {
+			return nil, fmt.Errorf("missing trailing NUL character from git diff-tree --cc --raw -z")
+		}
+		meta := o[:i]
+		o = o[i+1:]
+
+		parts := strings.Fields(meta)
+		if len(parts) < 2*(numParents+1)+1 || !strings.HasPrefix(parts[0], colons) {
+			return nil, fmt.Errorf("invalid git diff-tree --cc --raw output: %q", meta)
+		}
+		srcMode := strings.TrimPrefix(parts[0], colons)
+		dstMode := parts[numParents]
+		action := parts[len(parts)-1][:1]
+
+		i = strings.IndexByte(o, 0)
+		if i == -1 {
+			return nil, fmt.Errorf("missing trailing NUL character from git diff-tree --cc --raw -z")
+		}
+		p := o[:i]
+		o = o[i+1:]
+
+		gitMode := dstMode
+		if action == "D" {
+			gitMode = srcMode
+		}
+		inc, err := g.shouldIncludeFile(filter, p, action, gitMode, false)
+		if err != nil {
+			return nil, err
+		}
+		if inc {
+			modified = append(modified, &fileImpl{
+				a:          action,
+				path:       filepath.ToSlash(p),
+				commitHash: commitHash,
+			})
+		}
+	}
+	return modified, nil
 }
 
 // allFiles returns all the files in this checkout.
@@ -1118,7 +1441,7 @@ func (g *gitCheckout) allFiles(ctx context.Context, filter fileFilter) ([]file, 
 			if af := affectedByPath[p]; af != nil {
 				action, src = af.a, af.src
 			}
-			inc, err := g.shouldIncludeFile(filter, path, action, gitMode)
+			inc, err := g.shouldIncludeFile(filter, path, action, gitMode, true)
 			if err != nil {
 				return nil, err
 			}
@@ -1148,7 +1471,7 @@ func (g *gitCheckout) allFiles(ctx context.Context, filter fileFilter) ([]file, 
 			// relative to upstream, so report them the same way as
 			// affectedFiles does.
 			action := "A"
-			inc, err := g.shouldIncludeFile(filter, path, action, gitMode)
+			inc, err := g.shouldIncludeFile(filter, path, action, gitMode, true)
 			if err != nil {
 				return nil, err
 			}
@@ -1161,11 +1484,100 @@ func (g *gitCheckout) allFiles(ctx context.Context, filter fileFilter) ([]file, 
 	return all, g.err
 }
 
+func (g *gitCheckout) emptyTreeHash(ctx context.Context) (string, error) {
+	if g.upstreamIsEmptyTree {
+		return g.upstream.hash, nil
+	}
+	g.mu.Lock()
+	if g.emptyTree != "" {
+		h := g.emptyTree
+		g.mu.Unlock()
+		return h, nil
+	}
+	g.mu.Unlock()
+	h, err := runGitCmd(ctx, g.checkoutRoot, "hash-object", "-t", "tree", "--stdin")
+	if err != nil {
+		return "", err
+	}
+	g.mu.Lock()
+	g.emptyTree = h
+	g.mu.Unlock()
+	return h, nil
+}
+
+func (g *gitCheckout) parentsOf(ctx context.Context, hash string) ([]string, error) {
+	g.mu.Lock()
+	if parents, ok := g.commitParents[hash]; ok {
+		g.mu.Unlock()
+		return parents, nil
+	}
+	g.mu.Unlock()
+	out, err := runGitCmd(ctx, g.checkoutRoot, "rev-list", "--parents", "-n", "1", hash)
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Fields(out)
+	var parents []string
+	if len(fields) > 1 {
+		parents = fields[1:]
+	}
+	g.mu.Lock()
+	if g.commitParents == nil {
+		g.commitParents = make(map[string][]string)
+	}
+	g.commitParents[hash] = parents
+	g.mu.Unlock()
+	return parents, nil
+}
+
+func (g *gitCheckout) gitDiffRaw(ctx context.Context, fi *fileImpl) (string, error) {
+	args := []string{"diff", "--no-prefix", "-C", "-U0", "--no-ext-diff", "--irreversible-delete"}
+	if fi.commitHash != "" {
+		parents, err := g.parentsOf(ctx, fi.commitHash)
+		if err != nil {
+			return "", err
+		}
+		var base string
+		if len(parents) == 0 {
+			base, err = g.emptyTreeHash(ctx)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			base = parents[0]
+		}
+		if fi.src != "" {
+			args = append(args, base+":"+fi.src, fi.commitHash+":"+fi.path)
+		} else {
+			args = append(args, base, fi.commitHash, "--", fi.path)
+		}
+	} else {
+		ref := g.upstream.hash
+		if fi.uncommittedOnly {
+			ref = "HEAD"
+		}
+		if fi.src != "" {
+			// Compare against the source blob so git only diffs the renamed or
+			// copied file, even if the source path was also modified or
+			// replaced.
+			ref += ":" + fi.src
+		}
+		args = append(args, ref, "--", fi.path)
+	}
+	raw, err := runGitCmdRaw(ctx, g.checkoutRoot, 0, args...)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 func (g *gitCheckout) affectedLines(ctx context.Context, f file, changedOnly bool) (starlark.Value, error) {
 	action := f.action()
 	if action == "D" {
 		return make(starlark.Tuple, 0), nil
 	}
+	fi, _ := f.(*fileImpl)
+	isCommitScoped := fi != nil && (fi.commitHash != "" || fi.uncommittedOnly)
 	// Files with no action weren't modified relative to upstream, e.g.
 	// unmodified files returned by all_files() or with --all, or unmodified or
 	// git-ignored files passed explicitly on the command line. Checks should
@@ -1176,36 +1588,76 @@ func (g *gitCheckout) affectedLines(ctx context.Context, f file, changedOnly boo
 		}
 		return affectedLinesWhole(g.checkoutRoot, f.rootedpath())
 	}
-	// With --all, checks should consider every line of modified files too.
-	if g.returnAll && !changedOnly {
+	// With --all, workspace checks should consider every line of modified files
+	// too, unless changedOnly is set. Commit-scoped files are independent of
+	// --all.
+	if g.returnAll && !changedOnly && !isCommitScoped {
 		return affectedLinesWhole(g.checkoutRoot, f.rootedpath())
 	}
-	ref := g.upstream.hash
-	if fi, ok := f.(*fileImpl); ok && fi.src != "" {
-		// Compare against the source blob in upstream so git only diffs the
-		// renamed or copied file, even if the source path was also modified or
-		// replaced.
-		ref += ":" + fi.src
+	if fi == nil {
+		fi = &fileImpl{path: f.rootedpath(), a: action}
 	}
-	o := g.run(ctx, "diff", "--no-prefix", "-C", "-U0", "--no-ext-diff", "--irreversible-delete", ref, "--", f.rootedpath())
+	o, err := g.gitDiffRaw(ctx, fi)
+	if err != nil {
+		return nil, err
+	}
 	if o == "" {
-		if g.err != nil {
-			return nil, g.err
-		}
-		if action == "R" || action == "C" {
+		if action == "R" || action == "C" || fi.commitHash != "" {
 			// A rename or copy with no content changes produces an empty diff.
+			// Never fall back to reading the working tree for historical commits.
 			return make(starlark.Tuple, 0), nil
 		}
 		// `git diff` prints nothing for untracked files, which are entirely
 		// new. Fall back to the whole file for any other unexpected empty
 		// diff as well.
-		v, err := affectedLinesWhole(g.checkoutRoot, f.rootedpath())
-		if err != nil {
-			return nil, err
-		}
-		return v, nil
+		return affectedLinesWhole(g.checkoutRoot, f.rootedpath())
 	}
 	return parseDiffAffectedLines(o)
+}
+
+var (
+	errIsDirectory = errors.New("is a directory")
+	errIsSubmodule = errors.New("is a submodule")
+)
+
+func (g *gitCheckout) oldContent(ctx context.Context, f file, maxSize int64) ([]byte, bool, error) {
+	if f.action() == "A" {
+		return nil, false, nil
+	}
+	fi, _ := f.(*fileImpl)
+	if fi == nil {
+		fi = &fileImpl{path: f.rootedpath(), a: f.action()}
+	}
+	var baseRef string
+	if fi.commitHash != "" {
+		parents, err := g.parentsOf(ctx, fi.commitHash)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(parents) == 0 {
+			return nil, false, nil
+		}
+		baseRef = parents[0]
+	} else if fi.uncommittedOnly {
+		baseRef = "HEAD"
+	} else {
+		if g.upstreamIsEmptyTree {
+			return nil, false, nil
+		}
+		baseRef = g.upstream.hash
+	}
+	oldPath := fi.path
+	if fi.src != "" {
+		oldPath = fi.src
+	}
+	b, err := g.commitReadFile(ctx, baseRef, oldPath, maxSize)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errIsDirectory) || errors.Is(err, errIsSubmodule) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return b, true, nil
 }
 
 func parseDiffAffectedLines(o string) (starlark.Value, error) {
@@ -1223,6 +1675,10 @@ func parseDiffAffectedLines(o string) (starlark.Value, error) {
 		if done {
 			break
 		}
+	}
+	o = strings.TrimSuffix(o, "\n")
+	if o == "" {
+		return make(starlark.Tuple, 0), nil
 	}
 	res := make([]starlark.Value, 0, strings.Count(o, "\n")+1)
 	curr := 0
@@ -1246,44 +1702,257 @@ func parseDiffAffectedLines(o string) (starlark.Value, error) {
 			// Track the current line number.
 			res = append(res, starlark.Tuple{starlark.MakeInt(curr), starlark.String(after)})
 			curr++
-		} else if !strings.HasPrefix(l, "-") && l != "\\ No newline at end of file" && l != "" {
+		} else if !strings.HasPrefix(l, "-") && l != "\\ No newline at end of file" {
 			return nil, fmt.Errorf("unexpected diff line %q", l)
 		}
 	}
-	return starlark.Tuple(res), nil
+	resTuple := starlark.Tuple(res)
+	resTuple.Freeze()
+	return resTuple, nil
 }
 
-func (g *gitCheckout) commits(ctx context.Context) ([]scmCommit, error) {
+func (g *gitCheckout) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.err != nil {
-		return nil, g.err
+		err := g.err
+		g.mu.Unlock()
+		return nil, err
 	}
 	revisions := g.upstream.hash + ".." + g.head.hash
 	if g.upstreamIsEmptyTree {
 		// A tree can't be used as a range endpoint; HEAD is the only commit.
 		revisions = g.head.hash
 	}
-	o := g.run(ctx, "log", "--format=%H%n%B", "-z", revisions)
+	o := g.run(ctx, "log", "--format=%H%n%P%n%B", "-z", revisions)
 	if g.err != nil {
-		return nil, g.err
+		err := g.err
+		g.mu.Unlock()
+		return nil, err
 	}
-	if o == "" {
-		return nil, nil
-	}
-	parts := strings.Split(o, "\x00")
 	var commits []scmCommit
-	for _, p := range parts {
-		if p == "" {
-			continue
+	if o != "" {
+		if g.commitParents == nil {
+			g.commitParents = make(map[string][]string)
 		}
-		hash, message, ok := strings.Cut(p, "\n")
-		if !ok {
-			continue
+		for p := range strings.SplitSeq(o, "\x00") {
+			if p == "" {
+				continue
+			}
+			hash, rest, ok := strings.Cut(p, "\n")
+			if !ok {
+				continue
+			}
+			parentsLine, message, ok := strings.Cut(rest, "\n")
+			if !ok {
+				continue
+			}
+			var parents []string
+			if parentsLine != "" {
+				parents = strings.Fields(parentsLine)
+			}
+			g.commitParents[hash] = parents
+			commits = append(commits, scmCommit{hash: hash, message: message, isMerge: len(parents) > 1})
 		}
-		commits = append(commits, scmCommit{hash: hash, message: message})
+	}
+	g.mu.Unlock()
+
+	if includeUncommitted {
+		uncommitted, err := g.commitChangedFiles(ctx, "", fileFilter{includeDeleted: true, includeSymlinks: true})
+		if err != nil {
+			return nil, err
+		}
+		if len(uncommitted) > 0 {
+			commits = slices.Insert(commits, 0, scmCommit{hash: "", message: ""})
+		}
 	}
 	return commits, nil
+}
+
+func (g *gitCheckout) uncommittedFiles(ctx context.Context) ([]file, error) {
+	g.mu.Lock()
+	if g.uncommittedReady {
+		res := g.uncommittedAll
+		g.mu.Unlock()
+		return res, nil
+	}
+	g.mu.Unlock()
+
+	allFilter := fileFilter{includeDeleted: true, includeSymlinks: true}
+	raw, err := runGitCmdRaw(ctx, g.checkoutRoot, 0, "diff", "--raw", "-z", "-C", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	modified, err := g.parseRawDiff(string(raw), allFilter, "", true, true)
+	if err != nil {
+		return nil, err
+	}
+	if !g.ignoreUntracked {
+		untracked, err := g.untrackedFiles(ctx, allFilter, true)
+		if err != nil {
+			return nil, err
+		}
+		modified = append(modified, untracked...)
+	}
+	sort.Slice(modified, func(i, j int) bool { return modified[i].rootedpath() < modified[j].rootedpath() })
+
+	g.mu.Lock()
+	g.uncommittedAll = modified
+	g.uncommittedReady = true
+	g.mu.Unlock()
+	return modified, nil
+}
+
+func (g *gitCheckout) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	if hash == "" {
+		all, err := g.uncommittedFiles(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if filter.includeDeleted && filter.includeSymlinks {
+			return all, nil
+		}
+		res := make([]file, 0, len(all))
+		for _, f := range all {
+			if f.action() == "D" && !filter.includeDeleted {
+				continue
+			}
+			if fi, ok := f.(*fileImpl); ok && fi.isSymlink && !filter.includeSymlinks {
+				continue
+			}
+			res = append(res, f)
+		}
+		return res, nil
+	}
+
+	parents, err := g.parentsOf(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	var modified []file
+	switch len(parents) {
+	case 0:
+		emptyTree, err := g.emptyTreeHash(ctx)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := runGitCmdRaw(ctx, g.checkoutRoot, 0, "diff", "--raw", "-z", "-C", emptyTree, hash)
+		if err != nil {
+			return nil, err
+		}
+		modified, err = g.parseRawDiff(string(raw), filter, hash, false, false)
+		if err != nil {
+			return nil, err
+		}
+	case 1:
+		raw, err := runGitCmdRaw(ctx, g.checkoutRoot, 0, "diff", "--raw", "-z", "-C", parents[0], hash)
+		if err != nil {
+			return nil, err
+		}
+		modified, err = g.parseRawDiff(string(raw), filter, hash, false, false)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		raw, err := runGitCmdRaw(ctx, g.checkoutRoot, 0, "diff-tree", "--no-commit-id", "-r", "--cc", "--raw", "-z", hash)
+		if err != nil {
+			return nil, err
+		}
+		modified, err = g.parseCombinedRawDiff(string(raw), filter, hash, len(parents))
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Slice(modified, func(i, j int) bool { return modified[i].rootedpath() < modified[j].rootedpath() })
+	return modified, nil
+}
+
+func (g *gitCheckout) commitReadFile(ctx context.Context, hash, rootedPath string, maxSize int64) ([]byte, error) {
+	if hash == "" {
+		// Reject paths that traverse through an in-repo symlink directory so
+		// uncommitted reads match `git cat-file blob <hash>:<path>` and stay
+		// within the repository/subdir.
+		if parts := strings.Split(rootedPath, "/"); len(parts) > 1 {
+			cur := g.checkoutRoot
+			for _, seg := range parts[:len(parts)-1] {
+				cur = filepath.Join(cur, seg)
+				pfi, pErr := os.Lstat(cur)
+				if pErr != nil {
+					if errors.Is(pErr, fs.ErrNotExist) || errors.Is(pErr, syscall.ENOTDIR) || errors.Is(pErr, syscall.ELOOP) {
+						return nil, fs.ErrNotExist
+					}
+					if pathErr, ok := errors.AsType[*fs.PathError](pErr); ok {
+						return nil, pathErr.Err
+					}
+					return nil, pErr
+				}
+				if pfi.Mode()&fs.ModeSymlink != 0 {
+					return nil, fs.ErrNotExist
+				}
+			}
+		}
+		fullPath := filepath.Join(g.checkoutRoot, filepath.FromSlash(rootedPath))
+		fi, err := os.Lstat(fullPath)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+				return nil, fs.ErrNotExist
+			}
+			if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+				return nil, pathErr.Err
+			}
+			return nil, err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			// Match `git cat-file blob` for real commits by returning the
+			// symlink target bytes rather than following the symlink.
+			target, readlinkErr := os.Readlink(fullPath)
+			if readlinkErr != nil {
+				if pathErr, ok := errors.AsType[*fs.PathError](readlinkErr); ok {
+					return nil, pathErr.Err
+				}
+				return nil, readlinkErr
+			}
+			return truncateReadBytes(target, maxSize), nil
+		}
+		if fi.IsDir() {
+			return nil, errIsDirectory
+		}
+		b, err := readFileImpl(fullPath, maxSize)
+		if err != nil {
+			if pathErr, ok := errors.AsType[*fs.PathError](err); ok {
+				return nil, pathErr.Err
+			}
+			return nil, err
+		}
+		return b, nil
+	}
+	if rootedPath == "" || rootedPath == "." {
+		return nil, errIsDirectory
+	}
+	spec := hash + ":" + rootedPath
+	b, err := runGitCmdRaw(ctx, g.checkoutRoot, clampReadSize(maxSize), "cat-file", "blob", spec)
+	if err != nil {
+		// Inspect the tree entry with ls-tree rather than `cat-file -t`: a
+		// submodule gitlink (160000) points at an OID outside the
+		// superproject's object store, and ls-tree avoids locale-sensitive
+		// stderr matching.
+		if lsOut, lsErr := runGitCmdRaw(ctx, g.checkoutRoot, 0, "--literal-pathspecs", "ls-tree", "-z", hash, "--", rootedPath); lsErr == nil {
+			if len(lsOut) == 0 {
+				return nil, fs.ErrNotExist
+			}
+			first, _, _ := strings.Cut(string(lsOut), "\x00")
+			meta, _, _ := strings.Cut(first, "\t")
+			if fields := strings.Fields(meta); len(fields) >= 2 {
+				switch fields[1] {
+				case "tree":
+					return nil, errIsDirectory
+				case "commit":
+					return nil, errIsSubmodule
+				}
+			}
+		}
+		return nil, err
+	}
+	return b, nil
 }
 
 // Generic support.
@@ -1346,8 +2015,20 @@ func (r *rawTree) affectedLines(ctx context.Context, f file, changedOnly bool) (
 	return affectedLinesWhole(r.root, f.rootedpath())
 }
 
-func (r *rawTree) commits(ctx context.Context) ([]scmCommit, error) {
+func (r *rawTree) oldContent(ctx context.Context, f file, maxSize int64) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (r *rawTree) commits(ctx context.Context, includeUncommitted bool) ([]scmCommit, error) {
 	return nil, nil
+}
+
+func (r *rawTree) commitChangedFiles(ctx context.Context, hash string, filter fileFilter) ([]file, error) {
+	return nil, nil
+}
+
+func (r *rawTree) commitReadFile(ctx context.Context, hash, relPath string, maxSize int64) ([]byte, error) {
+	return nil, fs.ErrNotExist
 }
 
 // Starlark adapter code.
@@ -1447,17 +2128,33 @@ func ctxScmFiles(ctx context.Context, s *shacState, name string, args starlark.T
 //
 // Make sure to update //doc/stdlib.star whenever this function is modified.
 func ctxScmCommits(ctx context.Context, s *shacState, name string, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if err := starlark.UnpackArgs(name, args, kwargs); err != nil {
+	if len(args) > 0 {
+		return nil, fmt.Errorf("%s: unexpected positional arguments", name)
+	}
+	var argincludeUncommitted starlark.Bool
+	if err := starlark.UnpackArgs(name, args, kwargs,
+		"include_uncommitted?", &argincludeUncommitted,
+	); err != nil {
 		return nil, err
 	}
-	commits, err := s.scm.commits(ctx)
+	commits, err := s.scm.commits(ctx, bool(argincludeUncommitted))
 	if err != nil {
 		return nil, err
 	}
+	s.scmFilesMu.Lock()
+	if s.scmCommitsCache == nil {
+		s.scmCommitsCache = make(map[string]starlark.Value, len(commits))
+	}
 	res := make([]starlark.Value, 0, len(commits))
 	for _, c := range commits {
-		res = append(res, c.getMetadata())
+		v, ok := s.scmCommitsCache[c.hash]
+		if !ok {
+			v = c.getMetadata()
+			s.scmCommitsCache[c.hash] = v
+		}
+		res = append(res, v)
 	}
+	s.scmFilesMu.Unlock()
 	return starlark.Tuple(res), nil
 }
 

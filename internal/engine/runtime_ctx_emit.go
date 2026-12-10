@@ -319,6 +319,9 @@ func ctxEmitCommitMessageFinding(ctx context.Context, s *shacState, name string,
 	if !ok {
 		return fmt.Errorf("for parameter \"commit\": 'hash' field must be string")
 	}
+	if hashStr == "" {
+		return errors.New("for parameter \"commit\": cannot emit commit message finding for uncommitted changes")
+	}
 
 	msgVal, err := sStruct.Attr("message")
 	if err != nil || msgVal == nil {

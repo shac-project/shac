@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -75,6 +76,54 @@ func runGitCmd(ctx context.Context, dir string, args ...string) (string, error) 
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// limitedWriter buffers at most limit bytes (unlimited if limit <= 0) and
+// silently discards any remainder so the subprocess never sees SIGPIPE.
+type limitedWriter struct {
+	buf   bytes.Buffer
+	limit int64
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.limit > 0 {
+		rem := w.limit - int64(w.buf.Len())
+		if rem <= 0 {
+			return len(p), nil
+		}
+		if int64(len(p)) > rem {
+			w.buf.Write(p[:rem])
+			return len(p), nil
+		}
+	}
+	w.buf.Write(p)
+	return len(p), nil
+}
+
+// runGitCmdRaw runs a git command without trimming stdout or merging stderr
+// into it. If maxBytes > 0, at most maxBytes of stdout are buffered.
+func runGitCmdRaw(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, error) {
+	args = append([]string{
+		// Don't update the git index during read operations.
+		"--no-optional-locks",
+	}, args...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = gitEnv()
+	stdout := &limitedWriter{limit: maxBytes}
+	stderr := buffers.get()
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := execsupport.Run(ctx, cmd)
+	errOut := stderr.String()
+	buffers.push(stderr)
+	if err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); ok {
+			return nil, fmt.Errorf("error running git %s: %w\n%s", strings.Join(args, " "), err, errOut)
+		}
+		return nil, err
+	}
+	return stdout.buf.Bytes(), nil
 }
 
 // gitConfigEnv converts a map of key-value git config pairs into corresponding

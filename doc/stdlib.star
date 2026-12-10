@@ -284,6 +284,8 @@ def _ctx_emit_commit_message_finding(level, message, commit, line = None, col = 
       level: One of "notice", "warning" or "error".
       message: Message of the finding.
       commit: The commit object (from `ctx.scm.commits()`) this finding applies to.
+        Cannot be the synthetic uncommitted-changes commit returned by
+        `ctx.scm.commits(include_uncommitted = True)`.
       line: (optional) Line where the finding should start. 1 based.
       col: (optional) Column where the finding should start, as a 1-based byte
         offset.
@@ -563,8 +565,9 @@ def _ctx_scm_affected_files(glob = None, include_deleted = False, include_symlin
         excluded.
 
     Returns:
-      A map of {path: struct()} where the struct has a string field `action`
-      and a function `affected_lines(changed_only = False)`.
+      A map of {path: struct()} where the struct has a string field `action`,
+      a function `affected_lines(changed_only = False)`, and a function
+      `old_content(size = None)`.
 
       The `action` field's value is a single letter corresponding to the
       `--diff-filter` representation of the action per
@@ -586,11 +589,23 @@ def _ctx_scm_affected_files(glob = None, include_deleted = False, include_symlin
       so only the lines that changed are included. `changed_only` has no
       effect outside of a git checkout or with --stdin, where every line is
       considered changed.
+
+      `old_content(size = None)` returns the file's contents at the comparison
+      base as `bytes` (following renamed/copied files to their source path), or
+      `None` if the file did not exist at the comparison base (e.g. newly added
+      or untracked files, git-ignored files passed on the command line, `--stdin`,
+      or outside of a git checkout). `size` enforces the same truncation limits
+      as `ctx.io.read_file()` and accepts `None`.
     """
     pass
 
-def _ctx_scm_commits():
+def _ctx_scm_commits(include_uncommitted = False):
     """Returns the list of commits since the upstream (auto-detected, or set with `--diff-base`).
+
+    Most checks should use `ctx.scm.affected_files()` to inspect the current
+    workspace state. Only per-commit invariant checks (such as commit message
+    linters or checks that enforce invariants on every commit in a stack)
+    should inspect individual commits with `commit.changed_files()`.
 
     Example:
       ```python
@@ -607,10 +622,44 @@ def _ctx_scm_commits():
       shac.register_check(check_commit_messages)
       ```
 
+    Args:
+      include_uncommitted: (optional) If True and running in a git repository
+        with uncommitted changes (`HEAD..working_tree`, including untracked
+        files unless `--no-untracked` is passed), prepends a synthetic commit
+        with `hash = ""` and `message = ""` representing the uncommitted
+        changes. No synthetic commit is prepended when the working tree is
+        clean or outside of a git repository. The synthetic commit cannot be
+        passed to `ctx.emit.commit_message_finding()`.
+
     Returns:
-      A tuple of structs, each with `hash` (str) and `message` (str) fields.
-      The commits are returned in reverse chronological order (newest first).
-      Note: if running shac in a subdirectory, this still returns all commits in the repository range.
+      A tuple of structs, in reverse chronological order (newest first), each
+      with:
+      - `hash`: Commit hash string (empty string for the synthetic uncommitted
+        changes commit).
+      - `message`: Commit message string (empty string for the synthetic
+        uncommitted changes commit).
+      - `is_merge`: True if this is a merge commit (more than one parent),
+        False otherwise (including for the synthetic uncommitted changes
+        commit).
+      - `changed_files(glob = None, include_deleted = False, include_symlinks = False)`:
+        Returns a frozen dict of `{path: file_meta}` scoped strictly to that
+        commit relative to its parent (or `HEAD..working_tree` for the
+        synthetic uncommitted commit). Merge commits use combined diff
+        semantics so unchanged files from merged upstream branches are not
+        blamed; `affected_lines()` and `old_content()` on those files compare
+        against the first parent. Results respect `shac.textproto` `ignore`
+        patterns and nested `shac.star` subdirectories, and are independent of
+        `--all` and explicit CLI file arguments.
+      - `read_file(filepath, size = None)`: Returns the file contents at that
+        commit as `bytes` (or from disk for the synthetic uncommitted commit).
+        `filepath` must be a clean, relative POSIX path within the repository
+        (unlike `ctx.io.read_file()`, absolute paths are not accepted). `size`
+        enforces the same truncation limits as `ctx.io.read_file()` and accepts
+        `None`.
+
+      Note: if running shac in a subdirectory, this still returns all commits in
+      the repository range, while each commit's `changed_files()` and
+      `read_file()` are scoped to the subdirectory.
     """
     pass
 
@@ -648,8 +697,9 @@ def _ctx_scm_all_files(glob = None, include_deleted = False, include_symlinks = 
         excluded.
 
     Returns:
-      A map of {path: struct()} where the struct has a string field `action`
-      and a function `affected_lines(changed_only = False)`.
+      A map of {path: struct()} where the struct has a string field `action`,
+      a function `affected_lines(changed_only = False)`, and a function
+      `old_content(size = None)`.
 
       The `action` field's value is a single letter corresponding to the
       `--diff-filter` representation of the action per
@@ -658,7 +708,8 @@ def _ctx_scm_all_files(glob = None, include_deleted = False, include_symlinks = 
       modified relative to upstream have an empty action, e.g. unmodified
       files returned with --all or passed explicitly on the command line.
 
-      See ctx.scm.affected_files() for details about `affected_lines()`.
+      See ctx.scm.affected_files() for details about `affected_lines()` and
+      `old_content()`.
     """
     pass
 
@@ -1161,7 +1212,7 @@ asserts = struct(
 
 ## Methods inside the testing object.
 
-def _testing_commit(hash = "0000000000000000000000000000000000000000", message = ""):
+def _testing_commit(hash = "0000000000000000000000000000000000000000", message = "", files = None, is_merge = False):
     """Constructs a commit spec for testing.run(commits = [...]).
 
     Example:
@@ -1183,11 +1234,17 @@ def _testing_commit(hash = "0000000000000000000000000000000000000000", message =
       ```
 
     Args:
-      hash: (optional) Commit hash string.
+      hash: (optional) Non-empty commit hash string. Must be unique across all
+        commits passed to testing.run(commits = [...]).
       message: (optional) Commit message string.
+      files: (optional) Dict mapping file paths to string contents or
+        testing.file() specs representing files at this commit. Files with
+        affected = True (the default) are returned by commit.changed_files();
+        all non-deleted files are readable via commit.read_file().
+      is_merge: (optional) Whether commit.is_merge is True. Defaults to False.
 
     Returns:
-      A commit struct with hash and message attributes.
+      A commit struct with hash, message, files, and is_merge attributes.
     """
     pass
 
@@ -1300,7 +1357,7 @@ def _testing_exec_result(retcode = 0, stdout = "", stderr = ""):
     """
     pass
 
-def _testing_file(content = "", action = "M", affected_lines = None, affected = True):
+def _testing_file(content = "", action = "M", affected_lines = None, affected = True, old_content = None):
     """Constructs a virtual file specification for testing.run(files = {...}).
 
     Example:
@@ -1332,12 +1389,16 @@ def _testing_file(content = "", action = "M", affected_lines = None, affected = 
         Defaults to "M".
       affected_lines: (optional) Sequence of (line_num, text) pairs or dict of
         {line_num: text} overriding meta.affected_lines(). If None,
-        affected_lines() is computed from content.
+        affected_lines() is computed from old_content (if set) or content.
       affected: (optional) Whether the file is included in
         ctx.scm.affected_files(). Defaults to True. Like unmodified files in a
         git checkout, unaffected files that aren't deleted have an empty action
         and, unless affected_lines is set, no lines from
         affected_lines(changed_only = True).
+      old_content: (optional) Previous file contents as a string. When set,
+        meta.old_content() returns it as bytes and (unless affected_lines is
+        set) meta.affected_lines() is computed by diffing old_content against
+        content.
 
     Returns:
       A file_spec struct for passing in the files dictionary of testing.run().
@@ -1397,7 +1458,7 @@ def _testing_finding(
     """
     pass
 
-def _testing_run(check, *, files = None, commits = None, vars = None, exec_mocks = None, args = None, subdir = None):
+def _testing_run(check, *, files = None, commits = None, vars = None, exec_mocks = None, args = None, subdir = None, uncommitted_files = None):
     """Executes a check (or 0-argument check registration function) hermetically.
 
     Can only be called during `shac test`.
@@ -1440,6 +1501,13 @@ def _testing_run(check, *, files = None, commits = None, vars = None, exec_mocks
         result's files. For example, with subdir = "build", pass
         files = {"BUILD.gn": ...} to create //build/BUILD.gn, and expect
         findings for it to have filepath = "BUILD.gn".
+      uncommitted_files: (optional) Dict mapping file paths (relative to subdir,
+        if set) to string contents or testing.file() specs representing
+        uncommitted working-tree changes. When at least one entry has
+        affected = True (the default), ctx.scm.commits(include_uncommitted = True)
+        prepends a synthetic commit with hash = "" and message = "" exposing
+        these files. This only populates ctx.scm.commits(); pass files to
+        populate ctx.scm.all_files(), ctx.scm.affected_files(), and disk.
 
     Returns:
       A result struct with fields:

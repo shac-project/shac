@@ -5364,3 +5364,558 @@ func TestLevelAtLeast(t *testing.T) {
 		}
 	}
 }
+
+func TestRun_SCM_Git_CommitInspection(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stacked_and_uncommitted", func(t *testing.T) {
+		t.Parallel()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+		runGit(t, root, "remote", "add", "origin", "https://example.com/repo.git")
+
+		writeFile(t, root, "base.txt", "line1\nline2\nline3\n")
+		writeFile(t, root, "to_delete.txt", "bye\n")
+		writeFile(t, root, "to_rename.txt", "r1\nr2\nr3\nr4\nr5\n")
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			"  for c in ctx.scm.commits(include_uncommitted = True):",
+			"    label = c.message.strip() if c.hash else 'UNCOMMITTED'",
+			"    files = c.changed_files(include_deleted = True)",
+			"    for p, meta in sorted(files.items()):",
+			"      body = '<deleted>' if meta.action == 'D' else str(c.read_file(p, size = None))",
+			"      old = meta.old_content()",
+			"      old_str = '<none>' if old == None else str(old)",
+			"      print('%s|%s|%s|%r|old=%r|lines=%s' % (label, p, meta.action, body, old_str, meta.affected_lines()))",
+			"  # Verify positional glob and size truncation.",
+			"  c0 = ctx.scm.commits(include_uncommitted = True)[0]",
+			"  print('glob=%s' % sorted(c0.changed_files('c*.txt').keys()))",
+			"  print('trunc=%r' % str(c0.read_file('base.txt', size = 5)))",
+			"  print('old_trunc=%r' % str(c0.changed_files()['base.txt'].old_content(size = 5)))",
+			"",
+			"shac.register_check(cb)",
+		)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "base")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+		// Commit 1: edit base.txt (delete line2), rename+edit to_rename.txt, and delete to_delete.txt.
+		writeFile(t, root, "base.txt", "line1\nline3\n")
+		if err := os.Remove(filepath.Join(root, "to_delete.txt")); err != nil {
+			t.Fatalf("remove failed: %s", err)
+		}
+		if err := os.Remove(filepath.Join(root, "to_rename.txt")); err != nil {
+			t.Fatalf("remove failed: %s", err)
+		}
+		writeFile(t, root, "renamed.txt", "r1\nr2-mod\nr3\nr4\nr5\n")
+		runGit(t, root, "add", "-A")
+		runGit(t, root, "commit", "-m", "commit 1")
+
+		// Commit 2: edit base.txt again (append line4) and add c2.txt.
+		writeFile(t, root, "base.txt", "line1\nline3\nline4\n")
+		writeFile(t, root, "c2.txt", "hello\n")
+		runGit(t, root, "add", "-A")
+		runGit(t, root, "commit", "-m", "commit 2")
+
+		// Clean working tree: include_uncommitted=True should not prepend an
+		// empty synthetic commit.
+		r := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &r, Dir: root}); err != nil {
+			t.Fatalf("clean run failed: %s", err)
+		}
+		wantClean := "" +
+			"[//shac.star:9] commit 2|base.txt|M|\"line1\\nline3\\nline4\\n\"|old=\"line1\\nline3\\n\"|lines=((3, \"line4\"),)\n" +
+			"[//shac.star:9] commit 2|c2.txt|A|\"hello\\n\"|old=\"<none>\"|lines=((1, \"hello\"),)\n" +
+			"[//shac.star:9] commit 1|base.txt|M|\"line1\\nline3\\n\"|old=\"line1\\nline2\\nline3\\n\"|lines=()\n" +
+			"[//shac.star:9] commit 1|renamed.txt|R|\"r1\\nr2-mod\\nr3\\nr4\\nr5\\n\"|old=\"r1\\nr2\\nr3\\nr4\\nr5\\n\"|lines=((2, \"r2-mod\"),)\n" +
+			"[//shac.star:9] commit 1|to_delete.txt|D|\"<deleted>\"|old=\"bye\\n\"|lines=()\n" +
+			"[//shac.star:12] glob=[\"c2.txt\"]\n" +
+			"[//shac.star:13] trunc=\"line1\"\n" +
+			"[//shac.star:14] old_trunc=\"line1\"\n"
+		if diff := cmp.Diff(wantClean, r.b.String()); diff != "" {
+			t.Fatalf("clean run mismatch (-want +got):\n%s", diff)
+		}
+
+		// With --all and explicit file args, commit.changed_files() must stay
+		// scoped strictly to each commit.
+		rAll := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rAll, Dir: root, AllFiles: true}); err != nil {
+			t.Fatalf("--all run failed: %s", err)
+		}
+		if diff := cmp.Diff(wantClean, rAll.b.String()); diff != "" {
+			t.Fatalf("--all run mismatch (-want +got):\n%s", diff)
+		}
+		rFiles := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rFiles, Dir: root, Files: []string{filepath.Join(root, "c2.txt")}}); err != nil {
+			t.Fatalf("explicit files run failed: %s", err)
+		}
+		if diff := cmp.Diff(wantClean, rFiles.b.String()); diff != "" {
+			t.Fatalf("explicit files run mismatch (-want +got):\n%s", diff)
+		}
+
+		// Add uncommitted tracked edit and untracked file.
+		writeFile(t, root, "base.txt", "line1\nline3\nline4\nwork\n")
+		writeFile(t, root, "untracked.txt", "new\n")
+		rDirty := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rDirty, Dir: root}); err != nil {
+			t.Fatalf("dirty run failed: %s", err)
+		}
+		wantDirty := "" +
+			"[//shac.star:9] UNCOMMITTED|base.txt|M|\"line1\\nline3\\nline4\\nwork\\n\"|old=\"line1\\nline3\\nline4\\n\"|lines=((4, \"work\"),)\n" +
+			"[//shac.star:9] UNCOMMITTED|untracked.txt|A|\"new\\n\"|old=\"<none>\"|lines=((1, \"new\"), (2, \"\"))\n" +
+			strings.Replace(wantClean, "[//shac.star:12] glob=[\"c2.txt\"]\n", "[//shac.star:12] glob=[]\n", 1)
+		if diff := cmp.Diff(wantDirty, rDirty.b.String()); diff != "" {
+			t.Fatalf("dirty run mismatch (-want +got):\n%s", diff)
+		}
+
+		// With --no-untracked, untracked.txt is excluded from UNCOMMITTED.
+		rNoUntracked := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rNoUntracked, Dir: root, IgnoreUntracked: true}); err != nil {
+			t.Fatalf("--no-untracked run failed: %s", err)
+		}
+		wantNoUntracked := "" +
+			"[//shac.star:9] UNCOMMITTED|base.txt|M|\"line1\\nline3\\nline4\\nwork\\n\"|old=\"line1\\nline3\\nline4\\n\"|lines=((4, \"work\"),)\n" +
+			strings.Replace(wantClean, "[//shac.star:12] glob=[\"c2.txt\"]\n", "[//shac.star:12] glob=[]\n", 1)
+		if diff := cmp.Diff(wantNoUntracked, rNoUntracked.b.String()); diff != "" {
+			t.Fatalf("--no-untracked run mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("synthetic_commit_rejected_by_commit_message_finding", func(t *testing.T) {
+		t.Parallel()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			"  c = ctx.scm.commits(include_uncommitted = True)[0]",
+			"  ctx.emit.commit_message_finding(level = 'error', message = 'bad', commit = c)",
+			"",
+			"shac.register_check(cb)",
+		)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "initial")
+		writeFile(t, root, "dirty.txt", "dirty\n")
+
+		err := Run(t.Context(), &Options{Report: &reportNoPrint{t: t}, Dir: root})
+		if err == nil || !strings.Contains(err.Error(), "cannot emit commit message finding for uncommitted changes") {
+			t.Fatalf("expected synthetic commit rejection, got: %s", err)
+		}
+	})
+
+	t.Run("root_and_merge_commits", func(t *testing.T) {
+		t.Parallel()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+
+		writeFile(t, root, "base.txt", "1\n2\n3\n")
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			"  for c in ctx.scm.commits():",
+			"    files = c.changed_files()",
+			"    print('%s|merge=%s|%s' % (c.message.strip(), c.is_merge, sorted(files.keys())))",
+			"    for p, meta in sorted(files.items()):",
+			"      old = meta.old_content()",
+			"      print('  %s:old=%r lines=%s' % (p, None if old == None else str(old), meta.affected_lines()))",
+			"",
+			"shac.register_check(cb)",
+		)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "root commit")
+
+		// Verify root commit diffs against empty tree.
+		rRoot := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rRoot, Dir: root}); err != nil {
+			t.Fatalf("root commit run failed: %s", err)
+		}
+		if !strings.Contains(rRoot.b.String(), `root commit|merge=False|["base.txt", "shac.star"]`) {
+			t.Fatalf("unexpected root commit output:\n%s", rRoot.b.String())
+		}
+
+		// Create diverged upstream branch and merge it with a conflict
+		// resolution in base.txt; upstream_only.txt must not be blamed on the
+		// merge commit.
+		runGit(t, root, "remote", "add", "origin", "https://example.com/repo.git")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+		runGit(t, root, "checkout", "-b", "feat")
+		writeFile(t, root, "feat.txt", "f\n")
+		writeFile(t, root, "base.txt", "1\n2-feat\n3\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "feat commit")
+
+		runGit(t, root, "checkout", "main")
+		writeFile(t, root, "upstream_only.txt", "u\n")
+		writeFile(t, root, "base.txt", "1\n2-main\n3\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "upstream commit")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+		runGit(t, root, "checkout", "feat")
+		cmd := exec.CommandContext(t.Context(), "git", "merge", "--no-ff", "main")
+		cmd.Dir = root
+		cmd.Env = gitEnv()
+		outMerge, mergeErr := cmd.CombinedOutput()
+		if mergeErr == nil || !strings.Contains(string(outMerge), "CONFLICT") {
+			t.Fatalf("expected merge conflict in base.txt, err=%v out=%s", mergeErr, outMerge)
+		}
+		writeFile(t, root, "base.txt", "1\n2-resolved\n3\n")
+		runGit(t, root, "add", "base.txt")
+		runGit(t, root, "commit", "-m", "merge main")
+		if parents := strings.Fields(runGit(t, root, "rev-list", "--parents", "-n", "1", "HEAD")); len(parents) != 3 {
+			t.Fatalf("expected merge commit with 2 parents, got: %v", parents)
+		}
+
+		rMerge := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rMerge, Dir: root}); err != nil {
+			t.Fatalf("merge commit run failed: %s", err)
+		}
+		out := rMerge.b.String()
+		if !strings.Contains(out, `merge main|merge=True|["base.txt"]`) {
+			t.Fatalf("expected merge commit to only include base.txt, got:\n%s", out)
+		}
+		if !strings.Contains(out, `feat commit|merge=False|`) {
+			t.Fatalf("expected feat commit to have is_merge=False, got:\n%s", out)
+		}
+		if strings.Contains(out, "upstream_only.txt") {
+			t.Fatalf("merge commit should not blame upstream_only.txt, got:\n%s", out)
+		}
+		if !strings.Contains(out, `base.txt:old="1\n2-feat\n3\n" lines=((2, "2-resolved"),)`) {
+			t.Fatalf("expected merge commit old_content and affected_lines vs first parent, got:\n%s", out)
+		}
+	})
+
+	t.Run("filtered_and_subdir", func(t *testing.T) {
+		t.Parallel()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+		runGit(t, root, "remote", "add", "origin", "https://example.com/repo.git")
+
+		writeFile(t, root, "shac.textproto", "ignore: \"/ignored/\"\n")
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			"  for c in ctx.scm.commits(include_uncommitted = True):",
+			"    label = c.message.strip() if c.hash else 'UNCOMMITTED'",
+			"    print('root:%s|%s' % (label, sorted(c.changed_files().keys())))",
+			"",
+			"shac.register_check(cb)",
+		)
+		writeFile(t, root, "sub/shac.star",
+			"def cb(ctx):",
+			"  for c in ctx.scm.commits(include_uncommitted = True):",
+			"    label = c.message.strip() if c.hash else 'UNCOMMITTED'",
+			"    files = c.changed_files()",
+			"    print('%s|%s' % (label, sorted(files.keys())))",
+			"    for p, meta in sorted(files.items()):",
+			"      print('  read:%s=%r old=%r' % (p, str(c.read_file(p)), str(meta.old_content())))",
+			"",
+			"shac.register_check(cb)",
+		)
+		writeFile(t, root, "sub/a.txt", "v0\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "base")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+		writeFile(t, root, "sub/a.txt", "v1\n")
+		writeFile(t, root, "outside.txt", "out\n")
+		writeFile(t, root, "ignored/x.txt", "ign\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "c1")
+
+		// Uncommitted change ONLY in ignored/: neither root nor sub/ should see
+		// a synthetic UNCOMMITTED commit, and ignored/x.txt must stay ignored
+		// even when passed explicitly on the command line.
+		writeFile(t, root, "ignored/x.txt", "ign2\n")
+
+		wantLines := []string{
+			`[//shac.star:4] root:c1|["outside.txt", "sub/a.txt"]`,
+			`[//sub/shac.star:5] c1|["a.txt"]`,
+			`[//sub/shac.star:7]   read:a.txt="v1\n" old="v0\n"`,
+		}
+		checkOutput := func(t *testing.T, label string, got string) {
+			t.Helper()
+			gotLines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+			slices.Sort(gotLines)
+			if diff := cmp.Diff(wantLines, gotLines); diff != "" {
+				t.Fatalf("%s mismatch (-want +got):\n%s", label, diff)
+			}
+		}
+
+		r := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &r, Dir: root, Recurse: true}); err != nil {
+			t.Fatalf("subdir run failed: %s", err)
+		}
+		checkOutput(t, "ignored-only dirty run", r.b.String())
+
+		// Explicit CLI file argument pointing at an ignored file must not
+		// un-ignore it in commit.changed_files().
+		rExplicitIgnored := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rExplicitIgnored, Dir: root, Recurse: true, Files: []string{filepath.Join(root, "ignored/x.txt"), filepath.Join(root, "sub/a.txt")}}); err != nil {
+			t.Fatalf("explicit ignored run failed: %s", err)
+		}
+		checkOutput(t, "explicit ignored run", rExplicitIgnored.b.String())
+
+		// Dirtying outside.txt should prepend UNCOMMITTED for root but still
+		// not for sub/.
+		writeFile(t, root, "outside.txt", "out2\n")
+		rOutside := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &rOutside, Dir: root, Recurse: true}); err != nil {
+			t.Fatalf("outside dirty run failed: %s", err)
+		}
+		wantOutside := append([]string{`[//shac.star:4] root:UNCOMMITTED|["outside.txt"]`}, wantLines...)
+		slices.Sort(wantOutside)
+		gotOutside := strings.Split(strings.TrimSuffix(rOutside.b.String(), "\n"), "\n")
+		slices.Sort(gotOutside)
+		if diff := cmp.Diff(wantOutside, gotOutside); diff != "" {
+			t.Fatalf("outside dirty run mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("outside_git", func(t *testing.T) {
+		t.Parallel()
+		root := resolvedTempDir(t)
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			"  print('commits=%s' % (ctx.scm.commits(include_uncommitted = True),))",
+			"  for p, meta in sorted(ctx.scm.affected_files().items()):",
+			"    print('%s|%s' % (p, meta.old_content()))",
+			"",
+			"shac.register_check(cb)",
+		)
+		r := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &r, Dir: root}); err != nil {
+			t.Fatalf("non-git run failed: %s", err)
+		}
+		want := "[//shac.star:2] commits=()\n[//shac.star:4] shac.star|None\n"
+		if diff := cmp.Diff(want, r.b.String()); diff != "" {
+			t.Fatalf("non-git run mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("symlinks", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require elevated privileges on Windows")
+		}
+		t.Parallel()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+		runGit(t, root, "remote", "add", "origin", "https://example.com/repo.git")
+		writeFile(t, root, "target.txt", "secret target contents\n")
+		writeFile(t, root, "shac.star",
+			"def cb(ctx):",
+			"  for c in ctx.scm.commits(include_uncommitted = True):",
+			"    tag = 'UNCOMMITTED' if c.hash == '' else c.message.splitlines()[0]",
+			"    default_keys = sorted(c.changed_files().keys())",
+			"    with_links = c.changed_files(include_symlinks = True)",
+			"    print('%s|default=%s|links=%s' % (tag, default_keys, sorted(with_links.keys())))",
+			"    for p in sorted(with_links.keys()):",
+			"      print('  read:%s=%r' % (p, str(c.read_file(p))))",
+			"",
+			"shac.register_check(cb)",
+		)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "base")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+		if err := os.Symlink("target.txt", filepath.Join(root, "committed_link")); err != nil {
+			t.Fatalf("symlink failed: %s", err)
+		}
+		runGit(t, root, "add", "committed_link")
+		runGit(t, root, "commit", "-m", "add_link")
+
+		if err := os.Symlink("target.txt", filepath.Join(root, "uncommitted_link")); err != nil {
+			t.Fatalf("symlink failed: %s", err)
+		}
+		// Add a symlink loop and an in-repo symlink directory to verify
+		// uncommitted listing doesn't crash on ELOOP and read_file doesn't
+		// traverse symlinked parent directories.
+		if err := os.Symlink("loop_a", filepath.Join(root, "loop_a")); err != nil {
+			t.Fatalf("symlink loop failed: %s", err)
+		}
+		writeFile(t, root, "real_dir/child.txt", "inside\n")
+		if err := os.Symlink("real_dir", filepath.Join(root, "dir_link")); err != nil {
+			t.Fatalf("dir symlink failed: %s", err)
+		}
+
+		r := reportPrint{t: t}
+		if err := Run(t.Context(), &Options{Report: &r, Dir: root}); err != nil {
+			t.Fatalf("Run failed: %s", err)
+		}
+		want := "" +
+			"[//shac.star:6] UNCOMMITTED|default=[\"real_dir/child.txt\"]|links=[\"real_dir/child.txt\", \"uncommitted_link\"]\n" +
+			"[//shac.star:8]   read:real_dir/child.txt=\"inside\\n\"\n" +
+			"[//shac.star:8]   read:uncommitted_link=\"target.txt\"\n" +
+			"[//shac.star:6] add_link|default=[]|links=[\"committed_link\"]\n" +
+			"[//shac.star:8]   read:committed_link=\"target.txt\"\n"
+		if diff := cmp.Diff(want, r.b.String()); diff != "" {
+			t.Fatalf("symlink commit inspection mismatch (-want +got):\n%s", diff)
+		}
+
+		// Reading through a symlinked parent directory or symlink loop on the
+		// synthetic uncommitted commit must fail with "not found", matching
+		// git cat-file blob on real commits.
+		for _, badPath := range []string{"dir_link/child.txt", "loop_a/child.txt"} {
+			writeFile(t, root, "shac.star",
+				"def cb(ctx):",
+				"  c = ctx.scm.commits(include_uncommitted = True)[0]",
+				fmt.Sprintf("  c.read_file(%q)", badPath),
+				"",
+				"shac.register_check(cb)",
+			)
+			err := Run(t.Context(), &Options{Report: &reportNoPrint{t: t}, Dir: root})
+			if err == nil || !strings.Contains(err.Error(), "not found") {
+				t.Fatalf("read_file(%q) error = %s, want not found", badPath, err)
+			}
+		}
+	})
+
+	t.Run("read_file_errors", func(t *testing.T) {
+		t.Parallel()
+		root := resolvedTempDir(t)
+		initGit(t, root)
+		runGit(t, root, "remote", "add", "origin", "https://example.com/repo.git")
+		writeFile(t, root, "sub/a.txt", "hi\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "base")
+		runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+		// Use an OID absent from the superproject's object database, matching a
+		// real git submodule entry.
+		const externalSubmodOID = "0123456789abcdef0123456789abcdef01234567"
+		runGit(t, root, "update-index", "--add", "--cacheinfo", "160000,"+externalSubmodOID+",submod")
+		runGit(t, root, "commit", "-m", "add submod")
+		writeFile(t, root, "dirty.txt", "uncommitted\n")
+
+		errCases := []struct {
+			name    string
+			setup   string
+			expr    string
+			wantErr string
+		}{
+			{name: "missing", setup: `c = ctx.scm.commits()[0]`, expr: `c.read_file("missing.txt")`, wantErr: `not found`},
+			{name: "dir", setup: `c = ctx.scm.commits()[0]`, expr: `c.read_file("sub")`, wantErr: `is a directory`},
+			{name: "dot", setup: `c = ctx.scm.commits()[0]`, expr: `c.read_file(".")`, wantErr: `is a directory`},
+			{name: "submodule", setup: `c = ctx.scm.commits()[0]`, expr: `c.read_file("submod")`, wantErr: `is a submodule`},
+			{name: "enotdir_commit", setup: `c = ctx.scm.commits()[0]`, expr: `c.read_file("sub/a.txt/child")`, wantErr: `not found`},
+			{name: "enotdir_uncommitted", setup: `c = ctx.scm.commits(include_uncommitted = True)[0]`, expr: `c.read_file("sub/a.txt/child")`, wantErr: `not found`},
+			{name: "dir_uncommitted", setup: `c = ctx.scm.commits(include_uncommitted = True)[0]`, expr: `c.read_file("sub")`, wantErr: `is a directory`},
+			{name: "escape", setup: `c = ctx.scm.commits()[0]`, expr: `c.read_file("../a.txt")`, wantErr: `cannot escape root`},
+			{name: "abs", setup: `c = ctx.scm.commits()[0]`, expr: `c.read_file("/etc/passwd")`, wantErr: `do not use absolute path`},
+			{name: "positional_bool", setup: ``, expr: `ctx.scm.commits(True)`, wantErr: `unexpected positional arguments`},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				lines := []string{"def cb(ctx):"}
+				if tc.setup != "" {
+					lines = append(lines, "  "+tc.setup)
+				}
+				lines = append(lines, "  "+tc.expr, "", "shac.register_check(cb)")
+				writeFile(t, root, "shac.star", lines...)
+				err := Run(t.Context(), &Options{Report: &reportNoPrint{t: t}, Dir: root})
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Run(%s) error = %s, want substring %q", tc.name, err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), root) {
+					t.Fatalf("Run(%s) error leaked host root %q: %s", tc.name, root, err)
+				}
+			})
+		}
+	})
+}
+
+func TestRun_SCM_Git_OldContent(t *testing.T) {
+	t.Parallel()
+	root := resolvedTempDir(t)
+	initGit(t, root)
+	runGit(t, root, "remote", "add", "origin", "https://example.com/repo.git")
+
+	writeFile(t, root, ".gitignore", "ignored.txt\n")
+	writeFile(t, root, "unchanged.txt", "same\n")
+	writeFile(t, root, "renamed_same.txt", "move me\n")
+	writeFile(t, root, "deleted.txt", "gone\n")
+	writeFile(t, root, "shac.star",
+		"def cb(ctx):",
+		"  for p, meta in sorted(ctx.scm.all_files(include_deleted = True).items()):",
+		"    if p == 'shac.star':",
+		"      continue",
+		"    old = meta.old_content()",
+		"    print('%s|%s|%r' % (p, meta.action, None if old == None else str(old)))",
+		"",
+		"shac.register_check(cb)",
+	)
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "base")
+	// Add a gitlink (submodule) entry pointing at an OID outside the
+	// superproject's object database so we verify replacing it with a regular
+	// file (action "T") returns None from old_content().
+	const externalSubmodOID = "0123456789abcdef0123456789abcdef01234567"
+	runGit(t, root, "update-index", "--add", "--cacheinfo", "160000,"+externalSubmodOID+",submod")
+	runGit(t, root, "commit", "-m", "add submod")
+	runGit(t, root, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+	runGit(t, root, "mv", "renamed_same.txt", "renamed_same_dst.txt")
+	if err := os.Remove(filepath.Join(root, "deleted.txt")); err != nil {
+		t.Fatalf("remove failed: %s", err)
+	}
+	runGit(t, root, "rm", "--cached", "submod")
+	writeFile(t, root, "submod", "now a regular file\n")
+	runGit(t, root, "add", "submod")
+	writeFile(t, root, "untracked_text.txt", "u1\nu2\n")
+	writeFile(t, root, "ignored.txt", "ignored contents\n")
+
+	for _, allFiles := range []bool{false, true} {
+		t.Run(fmt.Sprintf("all=%t", allFiles), func(t *testing.T) {
+			r := reportPrint{t: t}
+			if err := Run(t.Context(), &Options{Report: &r, Dir: root, AllFiles: allFiles}); err != nil {
+				t.Fatalf("Run(AllFiles=%t) failed: %s", allFiles, err)
+			}
+			want := "" +
+				"[//shac.star:6] .gitignore||\"ignored.txt\\n\"\n" +
+				"[//shac.star:6] deleted.txt|D|\"gone\\n\"\n" +
+				"[//shac.star:6] renamed_same_dst.txt|R|\"move me\\n\"\n" +
+				"[//shac.star:6] submod|T|None\n" +
+				"[//shac.star:6] unchanged.txt||\"same\\n\"\n" +
+				"[//shac.star:6] untracked_text.txt|A|None\n"
+			if diff := cmp.Diff(want, r.b.String()); diff != "" {
+				t.Fatalf("mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("stdin", func(t *testing.T) {
+		r := reportPrint{t: t}
+		err := Run(t.Context(), &Options{
+			Report: &r,
+			Dir:    root,
+			Files:  []string{filepath.Join(root, "unchanged.txt")},
+			Stdin:  []byte("from stdin\n"),
+		})
+		if err != nil {
+			t.Fatalf("Run(Stdin) failed: %s", err)
+		}
+		want := "[//shac.star:6] unchanged.txt||None\n"
+		if diff := cmp.Diff(want, r.b.String()); diff != "" {
+			t.Fatalf("stdin mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("gitignored_explicit_file", func(t *testing.T) {
+		r := reportPrint{t: t}
+		err := Run(t.Context(), &Options{
+			Report: &r,
+			Dir:    root,
+			Files:  []string{filepath.Join(root, "ignored.txt")},
+		})
+		if err != nil {
+			t.Fatalf("Run(ignored.txt) failed: %s", err)
+		}
+		want := "" +
+			"[//shac.star:6] .gitignore||\"ignored.txt\\n\"\n" +
+			"[//shac.star:6] deleted.txt|D|\"gone\\n\"\n" +
+			"[//shac.star:6] ignored.txt||None\n" +
+			"[//shac.star:6] renamed_same_dst.txt|R|\"move me\\n\"\n" +
+			"[//shac.star:6] submod|T|None\n" +
+			"[//shac.star:6] unchanged.txt||\"same\\n\"\n" +
+			"[//shac.star:6] untracked_text.txt|A|None\n"
+		if diff := cmp.Diff(want, r.b.String()); diff != "" {
+			t.Fatalf("gitignored explicit file mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
