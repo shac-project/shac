@@ -1,5 +1,6 @@
 # Syntax for OWNERS files can be found at:
 # https://gerrit.googlesource.com/plugins/code-owners/+/HEAD/resources/Documentation/backend-find-owners.md
 
-maruel@google.com
+eakammer@google.com
+jcecil@google.com
 olivernewman@google.com
