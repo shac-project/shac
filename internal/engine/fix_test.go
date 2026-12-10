@@ -781,6 +781,85 @@ func TestFixWithWriter_Overlap(t *testing.T) {
 	}
 }
 
+// TestFixWithWriter_Stdin verifies that formatting contents from stdin ignores
+// the file's contents on disk, including in subprocesses that read the file,
+// as when `jj fix` formats a file from an older commit.
+func TestFixWithWriter_Stdin(t *testing.T) {
+	t.Parallel()
+	data := []struct {
+		name  string
+		stdin string
+		want  string
+	}{
+		{
+			name:  "fixed",
+			stdin: "from stdin\n",
+			want:  "FROM STDIN\n",
+		},
+		{
+			name:  "nothing to fix",
+			stdin: "ALREADY FORMATTED\n",
+			want:  "ALREADY FORMATTED\n",
+		},
+		{
+			name:  "empty",
+			stdin: "",
+			want:  "",
+		},
+	}
+	// Passes through the environment variables that `go run` needs.
+	config, err := filepath.Abs(filepath.Join("testdata", "print", "shac.textproto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, git := range []bool{true, false} {
+		for _, d := range data {
+			t.Run(fmt.Sprintf("%s/git=%t", d.name, git), func(t *testing.T) {
+				t.Parallel()
+				root := resolvedTempDir(t)
+				writeFile(t, root, "a/b/file.txt", "on disk\n")
+				// The check fails unless it can see this file next to file.txt.
+				writeFile(t, root, "a/b/sibling.txt", "")
+				copyFile(t, root, filepath.Join("testdata", "fix_stdin", "uppercase_with_subprocess.star"))
+				copyFile(t, root, filepath.Join("testdata", "fix_stdin", "print_file.go"))
+				if git {
+					initGit(t, root)
+					runGit(t, root, "add", ".")
+					runGit(t, root, "commit", "-m", "Initial commit")
+				}
+
+				o := Options{
+					Dir:        root,
+					EntryPoint: "uppercase_with_subprocess.star",
+					Files:      []string{filepath.Join(root, "a", "b", "file.txt")},
+					Recurse:    true,
+					Stdin:      []byte(d.stdin),
+					config:     config,
+				}
+				var b strings.Builder
+				if err := Fix(t.Context(), &o, true, &b); err != nil {
+					t.Fatal(err)
+				}
+				if diff := cmp.Diff(d.want, b.String()); diff != "" {
+					t.Errorf("Writer contains wrong content (-want +got):\n%s", diff)
+				}
+				if got := readFile(t, filepath.Join(root, "a", "b", "file.txt")); got != "on disk\n" {
+					t.Errorf("File on disk was modified: %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestFix_StdinWithoutWriter(t *testing.T) {
+	t.Parallel()
+	o := Options{Dir: t.TempDir(), Stdin: []byte("content\n")}
+	err := Fix(t.Context(), &o, true, nil)
+	if err == nil || err.Error() != "cannot fix contents from stdin without writing fixed contents" {
+		t.Fatalf("Fix() error = %v", err)
+	}
+}
+
 func TestApplyReplacements_TieBreaking(t *testing.T) {
 	t.Parallel()
 	content := "one\ntwo\n"

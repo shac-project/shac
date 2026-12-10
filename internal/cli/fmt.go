@@ -39,13 +39,13 @@ func (*fmtCmd) Description() string {
 
 func (c *fmtCmd) SetFlags(f *flag.FlagSet) {
 	c.commandBase.SetFlags(f)
-	f.BoolVar(&c.emit, "emit", false, "Print fixed contents to stdout instead of overwriting files")
+	f.BoolVar(&c.emit, "emit", false, "Read the file's contents from stdin and print the formatted contents to stdout instead of overwriting the file")
 }
 
 func (c *fmtCmd) Execute(ctx context.Context, files []string) error {
 	o := c.options(files)
-	if c.emit && len(files) > 1 {
-		return fmt.Errorf("--emit is only available if you are formatting one file")
+	if c.emit && len(files) != 1 {
+		return fmt.Errorf("--emit requires exactly one file")
 	}
 	var w io.Writer
 	var s []byte

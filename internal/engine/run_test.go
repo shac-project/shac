@@ -5343,6 +5343,51 @@ func TestRun_InvalidFailLevel(t *testing.T) {
 	}
 }
 
+func TestRun_StdinErrors(t *testing.T) {
+	t.Parallel()
+	root := resolvedTempDir(t)
+	subdir := filepath.Join(root, "sub")
+	mkdirAll(t, subdir)
+
+	data := []struct {
+		name    string
+		files   []string
+		wantErr string
+	}{
+		{
+			name:    "no files",
+			wantErr: "analyzing stdin requires exactly one file",
+		},
+		{
+			name:    "multiple files",
+			files:   []string{"a.txt", "b.txt"},
+			wantErr: "analyzing stdin requires exactly one file",
+		},
+		{
+			name:    "directory",
+			files:   []string{subdir},
+			wantErr: fmt.Sprintf("is a directory: %s", subdir),
+		},
+	}
+	for _, d := range data {
+		t.Run(d.name, func(t *testing.T) {
+			t.Parallel()
+			o := Options{
+				Dir:   root,
+				Files: d.files,
+				Stdin: []byte("content\n"),
+			}
+			err := Run(t.Context(), &o)
+			if err == nil {
+				t.Fatalf("Run() succeeded, want error %q", d.wantErr)
+			}
+			if err.Error() != d.wantErr {
+				t.Fatalf("Run() error = %q, want %q", err.Error(), d.wantErr)
+			}
+		})
+	}
+}
+
 func TestLevelAtLeast(t *testing.T) {
 	t.Parallel()
 	data := []struct {

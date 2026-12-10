@@ -401,6 +401,8 @@ type Options struct {
 	// of. Defaults to Notice.
 	FixLevel Level
 
+	// Stdin, if non-nil, holds the contents to analyze for the single file in
+	// Files instead of the contents on disk.
 	Stdin []byte
 
 	// noDirWarning disables the warning about directory arguments without
@@ -443,6 +445,9 @@ func (o *Options) fixLevel() Level {
 func Run(ctx context.Context, o *Options) error {
 	if o.FailLevel != Nothing && !o.FailLevel.isValid() {
 		return fmt.Errorf("invalid fail level %q", o.FailLevel)
+	}
+	if o.Stdin != nil && len(o.Files) != 1 {
+		return errors.New("analyzing stdin requires exactly one file")
 	}
 	tmpdir, err := os.MkdirTemp("", "shac")
 	if err != nil {
@@ -565,13 +570,27 @@ func runInner(ctx context.Context, o *Options, tmpdir string) error {
 			base:  scm,
 		}
 	}
-	if len(o.Stdin) > 0 && len(o.Files) == 1 {
+	// checkRoot is the root that the checks see, which differs from root when
+	// analyzing contents from stdin.
+	checkRoot, realRoot := root, ""
+	var extraMounts []sandbox.Mount
+	if o.Stdin != nil {
 		relPath := resolvedPaths[0]
 		if isDirPath(relPath) {
 			return fmt.Errorf("is a directory: %s", o.Files[0])
 		}
 		// Make a scm that is for just the one in-memory file
 		scm = &inMemoryFile{root: root, targetFile: &fileImpl{path: relPath}, data: o.Stdin, base: scm}
+		// Checks normally pass file paths to subprocesses like formatters,
+		// which read the file from disk. Point them at a copy of the checkout
+		// whose file has the stdin contents, since the file on disk may have
+		// different contents (e.g. `jj fix` formats files from older
+		// commits).
+		checkRoot, extraMounts, err = materializeStdinRoot(root, tmpdir, relPath, o.Stdin, doc.WritableRoot)
+		if err != nil {
+			return err
+		}
+		realRoot = root
 	}
 
 	var matcher gitignore.Matcher
@@ -656,7 +675,9 @@ func runInner(ctx context.Context, o *Options, tmpdir string) error {
 			filter:                    o.Filter,
 			entryPoint:                entryPoint,
 			r:                         o.Report,
-			root:                      root,
+			root:                      checkRoot,
+			realRoot:                  realRoot,
+			extraMounts:               extraMounts,
 			sandbox:                   sb,
 			scm:                       scm,
 			subdir:                    subdir,
@@ -810,7 +831,7 @@ func runInner(ctx context.Context, o *Options, tmpdir string) error {
 // were passed without --all and none of them contain any affected files, so
 // that `shac check <dir>` on a clean directory is not a silent no-op.
 func warnIfNoAffectedFilesInDirs(ctx context.Context, o *Options, scm scmCheckout, resolvedPaths []string) error {
-	if o.AllFiles || len(o.Stdin) > 0 {
+	if o.AllFiles || o.Stdin != nil {
 		return nil
 	}
 	if o.noDirWarning {
@@ -991,11 +1012,13 @@ type shacConfig struct {
 	// root is the root for the root shac.star that was executed. Usually uses
 	// "/" separators, even on Windows (see resolveRoot).
 	root string
-	// realRoot is the underlying repository root on disk when running a test
-	// against a virtualized root directory. Native path style.
+	// realRoot is the underlying repository root on disk when the checks run
+	// against a virtualized root directory, for tests or for contents from
+	// stdin.
 	realRoot string
 	// extraMounts holds resolved symlink targets outside realRoot (e.g. from a
-	// Bazel runfiles tree) that must be mounted into the sandbox during tests.
+	// Bazel runfiles tree) that must be mounted into the sandbox when running
+	// against a virtualized root directory.
 	extraMounts []sandbox.Mount
 	// vars is the map of runtime variables and their values.
 	vars map[string]string

@@ -70,6 +70,9 @@ func Fix(ctx context.Context, o *Options, quiet bool, w io.Writer) error {
 	if report != nil && w != nil {
 		return errors.New("cannot report findings when writing fixed contents")
 	}
+	if o.Stdin != nil && w == nil {
+		return errors.New("cannot fix contents from stdin without writing fixed contents")
+	}
 	// Emitting formatted output to w (shac fmt --emit) only supports a single
 	// file, not a directory.
 	if w != nil && len(o.Files) == 1 {
@@ -344,7 +347,7 @@ func fixOnce(ctx context.Context, o *Options, fc *findingCollector, w io.Writer)
 		// In this scenario, there are no fixes to perform, there is only one
 		// file being requested to format, and we are being requested to
 		// write the files contents out. Just emit the file right back out.
-		b, err := os.ReadFile(o.Files[0])
+		b, err := contentsToFix(o, o.Files[0])
 		if err != nil {
 			return res, err
 		}
@@ -356,7 +359,11 @@ func fixOnce(ctx context.Context, o *Options, fc *findingCollector, w io.Writer)
 	res.written = make(map[string][sha256.Size]byte, len(orderedFiles))
 	for _, f := range orderedFiles {
 		path := filepath.Join(f.root, f.path)
-		fr, err := fixFindings(path, fc.findingsByFile[f], w)
+		b, err := contentsToFix(o, path)
+		if err != nil {
+			return res, err
+		}
+		fr, err := fixFindings(path, b, fc.findingsByFile[f], w)
 		if err != nil {
 			return res, err
 		}
@@ -382,6 +389,16 @@ func fixOnce(ctx context.Context, o *Options, fc *findingCollector, w io.Writer)
 	return res, nil
 }
 
+// contentsToFix returns the contents that fixes for the file at path apply to.
+func contentsToFix(o *Options, path string) ([]byte, error) {
+	// With stdin, the checks only see the one file, whose contents on disk may
+	// differ from stdin.
+	if o.Stdin != nil {
+		return o.Stdin, nil
+	}
+	return os.ReadFile(path)
+}
+
 // fileFixResult summarizes the application of findings to one file.
 type fileFixResult struct {
 	// numFixed is the number of findings that were applied.
@@ -400,19 +417,12 @@ type fileFixResult struct {
 	changed bool
 }
 
-// fixFindings applies the given findings to the file at path, writing the
-// result to w if non-nil or back to the file otherwise.
-func fixFindings(path string, findings []findingToFix, w io.Writer) (fileFixResult, error) {
-	var res fileFixResult
-	fi, err := os.Stat(path)
-	if err != nil {
-		return res, err
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return res, err
-	}
-
+// fixFindings applies the given findings to b, the contents of the file at
+// path, writing the result to w if non-nil or back to the file otherwise.
+//
+// IMPORTANT: When w is non-nil, path may point into a deleted temporary root
+// (for Options.Stdin), so do not stat or read path in that branch.
+func fixFindings(path string, b []byte, findings []findingToFix, w io.Writer) (fileFixResult, error) {
 	content, res, err := applyReplacements(string(b), findings)
 	if err != nil {
 		return res, err
@@ -424,6 +434,10 @@ func fixFindings(path string, findings []findingToFix, w io.Writer) (fileFixResu
 			return res, err
 		}
 	} else {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return res, err
+		}
 		if err := os.WriteFile(path, []byte(content), fi.Mode()); err != nil {
 			return res, err
 		}

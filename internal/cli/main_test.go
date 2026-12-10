@@ -145,6 +145,16 @@ func TestMainErr(t *testing.T) {
 			return []string{"test", "-C", root},
 				"no test files found"
 		},
+		"fmt --emit with no files": func(t *testing.T) ([]string, string) {
+			root := t.TempDir()
+			return []string{"fmt", "--emit", "-C", root},
+				"--emit requires exactly one file"
+		},
+		"fmt --emit with multiple files": func(t *testing.T) ([]string, string) {
+			root := t.TempDir()
+			return []string{"fmt", "--emit", "-C", root, "a.txt", "b.txt"},
+				"--emit requires exactly one file"
+		},
 	}
 	for name, f := range data {
 		t.Run(name, func(t *testing.T) {

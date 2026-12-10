@@ -792,17 +792,6 @@ func detachFromRealRoot(testRoot, p string) error {
 	return nil
 }
 
-func isWithinDir(target, dir string) bool {
-	if dir == "" {
-		return false
-	}
-	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(target))
-	if err != nil {
-		return false
-	}
-	return rel == "." || filepath.IsLocal(rel)
-}
-
 // virtualFile is a file passed to testing.run(). It embeds fileImpl so it
 // gets the same lazily-computed metadata as a real file.
 type virtualFile struct {
@@ -1794,9 +1783,13 @@ func materializeTestRoot(realRoot, testRootDir, subdir string, writableRoot bool
 	var extraMounts []sandbox.Mount
 	if realRoot != "" {
 		_, statErr := os.Lstat(filepath.Join(realRoot, ".git"))
-		isGitRepo := statErr == nil
+		// In a non-git staged root (such as a Bazel .runfiles/_main tree),
+		// subdirectories are real directories whose leaf files are relative
+		// symlinks pointing outside realRoot. Recurse into subdirectories so
+		// leaf symlinks are resolved and mounted into the sandbox.
+		expandAllDirs := statErr != nil
 		seenMounts := make(map[string]bool)
-		if err := populateRealRootSymlinks(realRoot, realRoot, testRootDir, "", isGitRepo, writableRoot, shadowedPaths, seenMounts, &extraMounts); err != nil {
+		if err := populateRealRootSymlinks(realRoot, realRoot, testRootDir, "", expandAllDirs, writableRoot, shadowedPaths, seenMounts, &extraMounts); err != nil {
 			return nil, err
 		}
 	}
@@ -1818,57 +1811,6 @@ func materializeTestRoot(realRoot, testRootDir, subdir string, writableRoot bool
 		}
 	}
 	return extraMounts, nil
-}
-
-func populateRealRootSymlinks(realRoot, realDir, testDir, relPrefix string, isGitRepo, writableRoot bool, shadowedPaths, seenMounts map[string]bool, extraMounts *[]sandbox.Mount) error {
-	entries, err := os.ReadDir(realDir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if relPrefix == "" && name == ".git" {
-			continue
-		}
-		rel := name
-		if relPrefix != "" {
-			rel = relPrefix + "/" + name
-		}
-		srcPath := filepath.Join(realDir, name)
-		dstPath := filepath.Join(testDir, name)
-		// In a non-git staged root (such as a Bazel .runfiles/_main tree),
-		// subdirectories are real directories whose leaf files are relative
-		// symlinks pointing outside realRoot. Recurse into subdirectories so
-		// leaf symlinks are resolved and mounted into the sandbox.
-		if e.IsDir() && (shadowedPaths[rel] || !isGitRepo) {
-			if err := os.MkdirAll(dstPath, 0o700); err != nil {
-				return err
-			}
-			if err := populateRealRootSymlinks(realRoot, srcPath, dstPath, rel, isGitRepo, writableRoot, shadowedPaths, seenMounts, extraMounts); err != nil {
-				return err
-			}
-			continue
-		}
-		if !shadowedPaths[rel] {
-			linkTarget := srcPath
-			if e.Type()&os.ModeSymlink != 0 {
-				if resolved, evalErr := filepath.EvalSymlinks(srcPath); evalErr == nil {
-					linkTarget = resolved
-					if !isWithinDir(resolved, realRoot) && !seenMounts[resolved] {
-						seenMounts[resolved] = true
-						*extraMounts = append(*extraMounts, sandbox.Mount{
-							Path:     resolved,
-							Writable: writableRoot,
-						})
-					}
-				}
-			}
-			if err := os.Symlink(linkTarget, dstPath); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // RunTests discovers and executes Starlark *_test.star files.
