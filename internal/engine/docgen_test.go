@@ -44,15 +44,26 @@ func TestDocStdlib(t *testing.T) {
 
 func TestDoc(t *testing.T) {
 	t.Parallel()
-	p, err := filepath.Abs("../../shac.star")
+	root := t.TempDir()
+	writeFile(t, root, "shac.star",
+		`"""Checks for my project`,
+		``,
+		`Description of the module.`,
+		`"""`,
+		``,
+		`def my_check(ctx):`,
+		`    """Runs my check.`,
+		``,
+		`    Args:`,
+		`      ctx: A ctx instance.`,
+		`    """`,
+		`    pass`,
+	)
+	got, err := Doc(filepath.Join(root, "shac.star"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := Doc(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(got, "# Checks for shac itself\n\n") {
+	if !strings.HasPrefix(got, "# Checks for my project\n\n") {
 		t.Fatal(got)
 	}
 }

@@ -28,6 +28,24 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
+func TestMain(m *testing.M) {
+	// Prevent tests from fetching remote packages over the network or
+	// reading/polluting the host's shac package cache.
+	if err := os.Setenv("GIT_ALLOW_PROTOCOL", "file"); err != nil {
+		panic(err)
+	}
+	cacheDir, err := os.MkdirTemp("", "shac-test-cache-*")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("SHAC_CACHE_DIR", cacheDir); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(cacheDir)
+	os.Exit(code)
+}
+
 func copyTree(t *testing.T, dstDir, srcDir string, renamings map[string]string) {
 	t.Helper()
 	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {

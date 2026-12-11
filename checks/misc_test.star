@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//shac.star", "check_commit_subject_length", "new_todos", "suggest_version_bump")
+load("//checks/misc.star", "check_commit_subject_length", "new_todos", "suggest_version_bump")
 
 def test_suggest_version_bump_go_files_without_version_file():
     res = testing.run(

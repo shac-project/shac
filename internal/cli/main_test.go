@@ -34,6 +34,24 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
+func TestMain(m *testing.M) {
+	// Prevent tests from fetching remote packages over the network or
+	// reading/polluting the host's shac package cache.
+	if err := os.Setenv("GIT_ALLOW_PROTOCOL", "file"); err != nil {
+		panic(err)
+	}
+	cacheDir, err := os.MkdirTemp("", "shac-test-cache-*")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("SHAC_CACHE_DIR", cacheDir); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(cacheDir)
+	os.Exit(code)
+}
+
 func TestMainHelp(t *testing.T) {
 	data := []struct {
 		args []string

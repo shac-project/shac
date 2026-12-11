@@ -17,6 +17,13 @@
 
 min_shac_version: "0.1.69"
 allow_network: False
+requirements {
+    direct {
+        url: "fuchsia.googlesource.com/shac-project/generic-checks"
+        alias: "generic-checks"
+        version: "e9675b4736134026a39ccc26e407e03734161f19"
+    }
+}
 ignore: "/vendor/"
 # Vendored code for test data only.
 ignore: "/internal/engine/testdata/vendored/"

@@ -17,71 +17,12 @@
 This file will evolve as new shac functionality is being added.
 """
 
+load("@generic-checks//ifttt.star", "ifttt")
 load("//checks/buildifier.star", "buildifier")
 load("//checks/check_doc.star", "check_docs")
 load("//checks/go.star", "gofix", "gofmt", "gosec", "govet", "ineffassign", "no_fork_without_lock", "shadow", "staticcheck")
-load("//checks/ifttt.star", "ifttt")
 load("//checks/licenses.star", "check_license_headers")
-
-def suggest_version_bump(ctx):
-    affected_files = set(ctx.scm.affected_files())
-    if any([f.endswith(".go") and not f.endswith("_test.go") for f in affected_files]):
-        version_file = "internal/engine/version.go"
-        if "internal/engine/version.go" not in affected_files:
-            ctx.emit.finding(
-                level = "notice",
-                message = "Consider updating the shac version when making API changes.",
-                filepath = version_file,
-            )
-
-def check_commit_subject_length(ctx):
-    """Checks that the first line of the commit message is under 50 chars."""
-    for commit in ctx.scm.commits():
-        lines = commit.message.splitlines()
-        if lines and len(lines[0]) > 50:
-            ctx.emit.commit_message_finding(
-                level = "warning",
-                message = "Commit message subject line should be under 50 characters",
-                commit = commit,
-                line = 1,
-                col = 51,
-            )
-
-def _is_todo_valid(ctx, s):
-    """Returns True if the x part of "TODO(x): y" is valid."""
-
-    # For some project, it could be a bug number or an URL to a bug.
-    return bool(ctx.re.match("^[a-z]+$", s))
-
-def new_todos(ctx):
-    """Prints the added TODOs.
-
-    Args:
-      ctx: A ctx instance.
-    """
-    for path, meta in ctx.scm.affected_files().items():
-        for num, line in meta.affected_lines():
-            m = ctx.re.match("TODO\\(([^)]+)\\).*", line)
-            if not m:
-                continue
-
-            # TODO(maruel): Have ctx.re.match() return the offset since it's
-            # inefficient to calculate back.
-            if _is_todo_valid(ctx, m.groups[1]):
-                level = "notice"
-                message = m.groups[0]
-            else:
-                level = "error"
-                message = "Use a valid username in your TODO, %r is not valid" % m.groups[1]
-            ctx.emit.finding(
-                level = level,
-                message = message,
-                filepath = path,
-                line = num,
-                col = line.index(m.groups[0]) + 1,
-                end_line = num,
-                end_col = len(line) + 1,
-            )
+load("//checks/misc.star", "check_commit_subject_length", "new_todos", "suggest_version_bump")
 
 shac.register_check(buildifier)
 shac.register_check(check_commit_subject_length)

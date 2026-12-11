@@ -161,11 +161,17 @@ func TestRun_Fail(t *testing.T) {
 		},
 		{
 			"invalid var",
-			Options{
-				Vars: map[string]string{
-					"unknown_var": "",
-				},
-			},
+			func() Options {
+				root := t.TempDir()
+				writeFile(t, root, "shac.textproto", "")
+				writeFile(t, root, "shac.star", ``)
+				return Options{
+					Dir: root,
+					Vars: map[string]string{
+						"unknown_var": "",
+					},
+				}
+			}(),
 			"var not declared in shac.textproto: unknown_var",
 		},
 		{
