@@ -1,0 +1,63 @@
+# Copyright 2026 The Shac Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Mirror from GoB
+
+on:
+  schedule:
+    # Offset from :00 to avoid GitHub's top-of-the-hour cron queue.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+# The mirror job mints a GitHub App token so it can push commits that modify
+# .github/workflows/, which the default GITHUB_TOKEN is not allowed to do.
+permissions: {}
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'shac-project/shac'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.MIRROR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MIRROR_APP_PRIVATE_KEY }}
+
+      - name: Sync refs from GoB
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git init --bare repo.git
+          git --git-dir=repo.git fetch --no-tags \
+            https://fuchsia.googlesource.com/shac-project/shac \
+            '+refs/heads/main:refs/heads/main' \
+            '+refs/tags/*:refs/tags/*'
+          # Push explicit refspecs rather than --mirror: GoB exposes
+          # refs/changes/* and refs/meta/config, and GitHub rejects deleting
+          # its hidden refs/pull/* refs.
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git --git-dir=repo.git \
+            -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            push --prune \
+            "https://github.com/${GITHUB_REPOSITORY}.git" \
+            'refs/heads/main:refs/heads/main' \
+            'refs/tags/*:refs/tags/*'
