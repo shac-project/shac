@@ -53,9 +53,9 @@ func (doc *Document) Validate() error {
 		if len(doc.Requirements.Indirect) > 0 && len(doc.Requirements.Direct) == 0 {
 			return errors.New("cannot have indirect dependency without direct one")
 		}
-		requireVersion := doc.VendorPath == ""
+		hasVendorPath := doc.VendorPath != ""
 		for i, d := range doc.Requirements.Direct {
-			if err := d.validate(requireVersion); err != nil {
+			if err := d.validate(hasVendorPath); err != nil {
 				return fmt.Errorf("direct require block #%d: %w", i+1, err)
 			}
 			if _, ok := deps[d.Url]; ok {
@@ -70,7 +70,7 @@ func (doc *Document) Validate() error {
 			}
 		}
 		for i, d := range doc.Requirements.Indirect {
-			if err := d.validate(requireVersion); err != nil {
+			if err := d.validate(hasVendorPath); err != nil {
 				return fmt.Errorf("indirect require block #%d: %w", i+1, err)
 			}
 			if _, ok := deps[d.Url]; ok {
@@ -111,7 +111,7 @@ func (doc *Document) Validate() error {
 }
 
 // validate verifies a shac.textproto require block is valid.
-func (d *Dependency) validate(requireVersion bool) error {
+func (d *Dependency) validate(docHasVendorPath bool) error {
 	if d.Url == "" {
 		return errors.New("url must be set")
 	}
@@ -121,8 +121,16 @@ func (d *Dependency) validate(requireVersion bool) error {
 	if isBadAlias(d.Alias) {
 		return errors.New("alias is invalid")
 	}
+	if d.LocalPath != "" {
+		if strings.Contains(d.LocalPath, "\\") || path.IsAbs(d.LocalPath) || hasWindowsDrivePrefix(d.LocalPath) {
+			return fmt.Errorf("local_path %s must be a relative slash-separated path", d.LocalPath)
+		}
+		if path.Clean(d.LocalPath) != d.LocalPath {
+			return fmt.Errorf("local_path %s is not clean", d.LocalPath)
+		}
+	}
 	if d.Version == "" {
-		if requireVersion {
+		if !docHasVendorPath && d.LocalPath == "" {
 			return errors.New("version must be set")
 		}
 		return nil
@@ -193,4 +201,8 @@ func cleanURL(n string) (string, error) {
 // isBadAlias return true if the alias string looks invalid.
 func isBadAlias(s string) bool {
 	return strings.ContainsAny(s, "$^[]{}\"'\\:+*<>=.")
+}
+
+func hasWindowsDrivePrefix(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
 }

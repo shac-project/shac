@@ -1537,3 +1537,133 @@ func TestRunTests_CommitInspectionAndOldContent(t *testing.T) {
 		t.Fatalf("expected 8 test results, got %d: %+v", len(rep.results), rep.results)
 	}
 }
+
+func TestRunTests_LazyPackages(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	root := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, parent, "shared/api.star", "VALUE = 42\n")
+
+	// Declare three dependencies: one present via parent-traversing local_path,
+	// one missing local_path, and one unfetchable remote dependency.
+	writeFile(t, root, "shac.textproto", ""+
+		"requirements {\n"+
+		"  direct {\n"+
+		"    url: \"example.com/present\"\n"+
+		"    alias: \"present\"\n"+
+		"    local_path: \"../shared\"\n"+
+		"  }\n"+
+		"  direct {\n"+
+		"    url: \"example.com/missing\"\n"+
+		"    alias: \"missing\"\n"+
+		"    local_path: \"third_party/missing\"\n"+
+		"  }\n"+
+		"  direct {\n"+
+		"    url: \"example.invalid/unreachable\"\n"+
+		"    alias: \"unreachable\"\n"+
+		"    version: \"0123456789abcdef0123456789abcdef01234567\"\n"+
+		"  }\n"+
+		"}\n")
+
+	writeFile(t, root, "unrelated_test.star", ""+
+		"def test_ok():\n"+
+		"    asserts.eq(1 + 1, 2)\n")
+	writeFile(t, root, "present_test.star", ""+
+		"load(\"@present//api.star\", \"VALUE\")\n"+
+		"load(\"@example.com/present//api.star\", URL_VALUE = \"VALUE\")\n"+
+		"def test_present():\n"+
+		"    asserts.eq(VALUE, 42)\n"+
+		"    asserts.eq(URL_VALUE, 42)\n")
+	writeFile(t, root, "missing_test.star", ""+
+		"load(\"@missing//api.star\", \"NOPE\")\n"+
+		"def test_missing():\n"+
+		"    asserts.eq(NOPE, 1)\n")
+	writeFile(t, root, "unknown_test.star", ""+
+		"load(\"@unknown//api.star\", \"NOPE\")\n"+
+		"def test_unknown():\n"+
+		"    asserts.eq(NOPE, 1)\n")
+
+	// Running tests that do not load missing or unreachable dependencies must
+	// succeed without touching missing directories or the network.
+	rep := &capturingTestReporter{}
+	if err := RunTests(t.Context(), &Options{
+		Dir:          root,
+		Files:        []string{filepath.Join(root, "unrelated_test.star"), filepath.Join(root, "present_test.star")},
+		TestReporter: rep,
+	}); err != nil {
+		t.Fatalf("RunTests failed: %s", err)
+	}
+	if len(rep.results) != 2 {
+		t.Fatalf("expected 2 test results, got %d: %+v", len(rep.results), rep.results)
+	}
+
+	// Loading a missing local_path dependency fails lazily with a clear error.
+	err := RunTests(t.Context(), &Options{
+		Dir:          root,
+		Files:        []string{filepath.Join(root, "missing_test.star")},
+		TestReporter: &capturingTestReporter{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "local_path for example.com/missing") {
+		t.Fatalf("expected missing local_path error, got: %s", err)
+	}
+
+	// Loading an undeclared package still reports "package not found".
+	err = RunTests(t.Context(), &Options{
+		Dir:          root,
+		Files:        []string{filepath.Join(root, "unknown_test.star")},
+		TestReporter: &capturingTestReporter{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "package not found") {
+		t.Fatalf("expected package not found error, got: %s", err)
+	}
+}
+
+func TestRunTests_LazyRemotePackage(t *testing.T) {
+	// Not parallel: uses t.Setenv for GIT_CONFIG_* URL rewriting.
+	depRepo := t.TempDir()
+	initGit(t, depRepo)
+	writeFile(t, depRepo, "api.star", "REMOTE_VAL = \"from_git\"\n")
+	runGit(t, depRepo, "add", "api.star")
+	runGit(t, depRepo, "commit", "-m", "initial")
+	sha := strings.TrimSpace(runGit(t, depRepo, "rev-parse", "HEAD"))
+
+	root := t.TempDir()
+	cacheDir := t.TempDir()
+	writeFile(t, root, "shac.textproto", ""+
+		"requirements {\n"+
+		"  direct {\n"+
+		"    url: \"example.com/remote\"\n"+
+		"    alias: \"remote\"\n"+
+		"    version: \""+sha+"\"\n"+
+		"  }\n"+
+		"}\n")
+	writeFile(t, root, "remote_test.star", ""+
+		"load(\"@remote//api.star\", \"REMOTE_VAL\")\n"+
+		"def test_remote():\n"+
+		"    asserts.eq(REMOTE_VAL, \"from_git\")\n")
+
+	t.Setenv("GIT_CONFIG_GLOBAL", "")
+	t.Setenv("GIT_CONFIG_SYSTEM", "")
+	t.Setenv("GIT_CONFIG_NOGLOBAL", "true")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "true")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url."+depRepo+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", "https://example.com/remote")
+
+	rep := &capturingTestReporter{}
+	if err := RunTests(t.Context(), &Options{
+		Dir:          root,
+		cacheDir:     cacheDir,
+		Files:        []string{filepath.Join(root, "remote_test.star")},
+		TestReporter: rep,
+	}); err != nil {
+		t.Fatalf("RunTests with lazy remote package failed: %s", err)
+	}
+	if len(rep.results) != 1 || rep.results[0].err != "" {
+		t.Fatalf("unexpected test results: %+v", rep.results)
+	}
+}

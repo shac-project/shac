@@ -116,6 +116,8 @@ type starlarkEnv struct {
 	testGlobals starlark.StringDict
 	// packages are all the available packages. It must include __main__.
 	packages map[string]fs.FS
+	// loadPackage, if set, lazily resolves external packages on first load().
+	loadPackage func(ctx context.Context, pkg string) (fs.FS, error)
 	// Options for parsing Starlark.
 	opts *syntax.FileOptions
 
@@ -283,7 +285,16 @@ func (e *starlarkEnv) loadInner(th *starlark.Thread, sk sourceKey) (starlark.Str
 
 	// It's a new file that wasn't load'ed yet. ss.mu is still held which will
 	// block concurrent loading.
-	if pkg := e.packages[sk.pkg]; pkg != nil {
+	pkg := e.packages[sk.pkg]
+	if pkg == nil && e.loadPackage != nil {
+		var err error
+		pkg, err = e.loadPackage(getContext(th), sk.pkg)
+		if err != nil {
+			source.err = err
+			return source.globals, source.err
+		}
+	}
+	if pkg != nil {
 		if f, err := pkg.Open(sk.relpath); err == nil {
 			var d []byte
 			if d, err = io.ReadAll(f); err == nil {

@@ -1860,10 +1860,8 @@ func runTestsInner(ctx context.Context, tmpdir string, o *Options) error {
 	if err != nil {
 		return err
 	}
-	packages, err := retrievePackagesForRoot(ctx, root, o.cacheDir, tmpdir, &doc)
-	if err != nil {
-		return err
-	}
+	packages := map[string]fs.FS{"__main__": os.DirFS(root)}
+	loadPackage := newLazyPackageLoader(root, o.cacheDir, tmpdir, &doc)
 
 	vars, err := resolveVars(&doc, o.Vars, config, configExists)
 	if err != nil {
@@ -1891,6 +1889,7 @@ func runTestsInner(ctx context.Context, tmpdir string, o *Options) error {
 			testGlobals: getTestPredeclared(),
 			sources:     map[string]*loadedSource{},
 			packages:    packages,
+			loadPackage: loadPackage,
 			opts:        starlarkOptions(),
 		}
 		fileTmpDir := filepath.Join(tmpdir, fmt.Sprintf("testfile-%d", idx))

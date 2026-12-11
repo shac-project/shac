@@ -145,6 +145,90 @@ func TestDocument_Validate(t *testing.T) {
 				"}\n",
 			"direct require block #1: " + shaErr,
 		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    alias: \"bar\"\n" +
+				"    local_path: \"third_party/bar/src\"\n" +
+				"  }\n" +
+				"}\n",
+			"",
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"../../third_party/bar/src\"\n" +
+				"  }\n" +
+				"}\n",
+			"",
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"third_party/bar\"\n" +
+				"    version: \"" + validSHA + "\"\n" +
+				"  }\n" +
+				"}\n",
+			"",
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"third_party/bar\"\n" +
+				"    version: \"v1.0.0\"\n" +
+				"  }\n" +
+				"}\n",
+			"direct require block #1: " + shaErr,
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"/abs/path\"\n" +
+				"  }\n" +
+				"}\n",
+			"direct require block #1: local_path /abs/path must be a relative slash-separated path",
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"C:/abs/path\"\n" +
+				"  }\n" +
+				"}\n",
+			"direct require block #1: local_path C:/abs/path must be a relative slash-separated path",
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"third_party\\\\bar\"\n" +
+				"  }\n" +
+				"}\n",
+			"direct require block #1: local_path third_party\\bar must be a relative slash-separated path",
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"third_party/bar/\"\n" +
+				"  }\n" +
+				"}\n",
+			"direct require block #1: local_path third_party/bar/ is not clean",
+		},
+		{
+			"requirements {\n" +
+				"  direct {\n" +
+				"    url: \"example.com/bar\"\n" +
+				"    local_path: \"a/../b\"\n" +
+				"  }\n" +
+				"}\n",
+			"direct require block #1: local_path a/../b is not clean",
+		},
 
 		// Document.Validate()
 		{

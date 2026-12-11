@@ -101,8 +101,14 @@ message Dependency {
   // load() statements.
   string alias = 2;
   // version is the pinned 40-character lowercase hex Git commit SHA.
-  // Optional when vendor_path is set.
+  // Optional when local_path or Document.vendor_path is set.
   string version = 3;
+  // local_path is an optional clean slash-separated path to a local checkout
+  // of this dependency, relative to the shac.textproto root directory (may
+  // traverse parent directories via ".."). When set, shac loads the package
+  // directly from this directory instead of Document.vendor_path or fetching
+  // from git, and version is optional.
+  string local_path = 4;
 }
 
 // Property is a property name.

@@ -562,3 +562,183 @@ func TestRun_VendoredPackage(t *testing.T) {
 	)
 	testStarlarkPrint(t, dir, "shac.star", false, false, "[//shac.star:17] True\n")
 }
+
+func TestRun_LocalPathPackage(t *testing.T) {
+	t.Parallel()
+	// Place a shared package outside a nested subrepo, mirroring
+	// vendor/google loading ../../third_party/shac-project/generic-checks/src.
+	t.Run("root_and_parent_traversal", func(t *testing.T) {
+		t.Parallel()
+		parent := t.TempDir()
+		writeFile(t, parent, "third_party/pkg/src/api.star",
+			"load(\"./helper.star\", \"VAL\")",
+			"GREETING = \"hello \" + VAL",
+		)
+		writeFile(t, parent, "third_party/pkg/src/helper.star",
+			"VAL = \"world\"",
+		)
+		writeFile(t, parent, "shac.textproto",
+			"requirements {",
+			"  direct {",
+			"    url: \"example.com/pkg\"",
+			"    alias: \"pkg\"",
+			"    local_path: \"third_party/pkg/src\"",
+			"  }",
+			"}",
+		)
+		writeFile(t, parent, "shac.star",
+			"load(\"@pkg//api.star\", \"GREETING\")",
+			"load(\"@example.com/pkg//helper.star\", \"VAL\")",
+			"print(GREETING + \":\" + VAL)",
+		)
+		testStarlarkPrint(t, parent, "shac.star", false, false, "[//shac.star:3] hello world:world\n")
+
+		subrepo := filepath.Join(parent, "vendor", "sub")
+		if err := os.MkdirAll(subrepo, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, subrepo, "shac.textproto",
+			"requirements {",
+			"  direct {",
+			"    url: \"example.com/pkg\"",
+			"    alias: \"pkg\"",
+			"    local_path: \"../../third_party/pkg/src\"",
+			"  }",
+			"}",
+		)
+		writeFile(t, subrepo, "shac.star",
+			"load(\"@pkg//api.star\", \"GREETING\")",
+			"print(GREETING)",
+		)
+		testStarlarkPrint(t, subrepo, "shac.star", false, false, "[//shac.star:2] hello world\n")
+	})
+
+	t.Run("overrides_vendor_path", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFile(t, dir, "third_party/pkg/src/api.star", "GREETING = \"from_local_path\"")
+		writeFile(t, dir, "vendor/example.com/pkg/api.star", "GREETING = \"from_vendor\"")
+		writeFile(t, dir, "vendor/example.com/other/api.star", "OTHER = \"from_vendor\"")
+		writeFile(t, dir, "shac.textproto",
+			"vendor_path: \"vendor\"",
+			"requirements {",
+			"  direct {",
+			"    url: \"example.com/pkg\"",
+			"    alias: \"pkg\"",
+			"    local_path: \"third_party/pkg/src\"",
+			"  }",
+			"  direct {",
+			"    url: \"example.com/other\"",
+			"    alias: \"other\"",
+			"  }",
+			"}",
+		)
+		writeFile(t, dir, "shac.star",
+			"load(\"@pkg//api.star\", \"GREETING\")",
+			"load(\"@other//api.star\", \"OTHER\")",
+			"print(GREETING + \":\" + OTHER)",
+		)
+		testStarlarkPrint(t, dir, "shac.star", false, false, "[//shac.star:3] from_local_path:from_vendor\n")
+	})
+
+	t.Run("missing_local_path", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		writeFile(t, dir, "shac.textproto",
+			"requirements {",
+			"  direct {",
+			"    url: \"example.com/missing\"",
+			"    alias: \"missing\"",
+			"    local_path: \"does/not/exist\"",
+			"  }",
+			"}",
+		)
+		writeFile(t, dir, "shac.star", "")
+		if err := Run(t.Context(), &Options{Report: &reportNoPrint{t: t}, Dir: dir}); err == nil || !strings.Contains(err.Error(), "local_path for example.com/missing") {
+			t.Fatalf("expected missing local_path error, got: %s", err)
+		}
+	})
+
+	t.Run("mixed_local_path_and_remote", func(t *testing.T) {
+		t.Parallel()
+		const sha = "0123456789abcdef0123456789abcdef01234567"
+		root := t.TempDir()
+		cacheRoot := t.TempDir()
+		writeFile(t, root, "local_dep/api.star", "LOCAL = 1")
+		var fetched []string
+		p := packageManager{
+			root: cacheRoot,
+			gitCommand: func(ctx context.Context, d string, args ...string) (string, error) {
+				if len(args) >= 3 && args[0] == "fetch" {
+					fetched = append(fetched, args[2])
+				}
+				if len(args) == 2 && args[0] == "rev-parse" && args[1] == "HEAD" {
+					return sha + "\n", nil
+				}
+				return "", nil
+			},
+			pkgConcurrency: 1,
+		}
+		doc := Document{
+			Requirements: &Requirements{
+				Direct: []*Dependency{
+					{
+						Url:       "example.com/local",
+						Alias:     "local",
+						Version:   sha,
+						LocalPath: "local_dep",
+					},
+					{
+						Url:     "example.com/remote",
+						Alias:   "remote",
+						Version: sha,
+					},
+				},
+			},
+		}
+		if !hasRemoteDeps(&doc) {
+			t.Fatal("expected hasRemoteDeps to be true for mixed local_path and remote deps")
+		}
+		pkgs, err := p.retrievePackages(t.Context(), root, &doc)
+		if err != nil {
+			t.Fatalf("retrievePackages failed: %s", err)
+		}
+		if diff := cmp.Diff([]string{"https://example.com/remote"}, fetched); diff != "" {
+			t.Fatalf("unexpected remote fetches (-want +got):\n%s", diff)
+		}
+		if pkgs["local"] == nil || pkgs["remote"] == nil {
+			t.Fatalf("expected both local and remote packages to be populated, got keys: %v", pkgs)
+		}
+	})
+
+	t.Run("skips_cache_dir_for_local_only", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "local_dep/api.star", "LOCAL = 1")
+		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		doc := Document{
+			Requirements: &Requirements{
+				Direct: []*Dependency{
+					{
+						Url:       "example.com/local",
+						Alias:     "local",
+						LocalPath: "local_dep",
+					},
+				},
+			},
+		}
+		if hasRemoteDeps(&doc) {
+			t.Fatal("expected hasRemoteDeps to be false for local_path-only deps")
+		}
+		pkgs, err := retrievePackagesForRoot(t.Context(), root, filepath.Join(blockingFile, "sub"), t.TempDir(), &doc)
+		if err != nil {
+			t.Fatalf("retrievePackagesForRoot should skip cache dir for local_path-only deps, got: %s", err)
+		}
+		if pkgs["local"] == nil {
+			t.Fatalf("expected local package to be populated, got keys: %v", pkgs)
+		}
+	})
+}

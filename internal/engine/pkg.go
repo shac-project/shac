@@ -76,12 +76,47 @@ func (doc *Document) allDependencies() []*Dependency {
 	return deps
 }
 
+func hasRemoteDeps(doc *Document) bool {
+	if doc.VendorPath != "" {
+		return false
+	}
+	for _, d := range doc.allDependencies() {
+		if d.LocalPath == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveLocalDep(root, vendorPath string, d *Dependency) (fs.FS, bool, error) {
+	if d.LocalPath != "" {
+		dir := filepath.Join(root, filepath.FromSlash(d.LocalPath))
+		if err := isDir(dir); err != nil {
+			return nil, true, fmt.Errorf("local_path for %s: %w", d.Url, err)
+		}
+		return os.DirFS(dir), true, nil
+	}
+	if vendorPath != "" {
+		vendorRoot := filepath.Join(root, filepath.FromSlash(vendorPath))
+		dir := filepath.Join(vendorRoot, filepath.FromSlash(d.Url))
+		rel, err := filepath.Rel(vendorRoot, dir)
+		if err != nil || !filepath.IsLocal(rel) {
+			return nil, true, fmt.Errorf("vendored path for %s escapes vendor_path", d.Url)
+		}
+		if err := isDir(dir); err != nil {
+			return nil, true, fmt.Errorf("vendored %w", err)
+		}
+		return os.DirFS(dir), true, nil
+	}
+	return nil, false, nil
+}
+
 func retrievePackagesForRoot(ctx context.Context, root, cacheDir, tmpdir string, doc *Document) (map[string]fs.FS, error) {
 	if len(doc.allDependencies()) == 0 {
 		return map[string]fs.FS{"__main__": os.DirFS(root)}, nil
 	}
 	pkgCache := tmpdir
-	if doc.VendorPath == "" {
+	if hasRemoteDeps(doc) {
 		var err error
 		pkgCache, err = resolvePkgCacheDir(cacheDir, tmpdir)
 		if err != nil {
@@ -89,6 +124,61 @@ func retrievePackagesForRoot(ctx context.Context, root, cacheDir, tmpdir string,
 		}
 	}
 	return newPackageManager(pkgCache).retrievePackages(ctx, root, doc)
+}
+
+type lazyPkgEntry struct {
+	dep  *Dependency
+	once sync.Once
+	fsys fs.FS
+	err  error
+}
+
+// newLazyPackageLoader returns a loadPackage callback that resolves declared
+// external packages on first load() instead of eagerly at startup. This lets
+// `shac test` run in minimal checkouts (or offline) when a test file does not
+// load a declared dependency.
+func newLazyPackageLoader(root, cacheDir, tmpdir string, doc *Document) func(ctx context.Context, pkg string) (fs.FS, error) {
+	deps := doc.allDependencies()
+	if len(deps) == 0 {
+		return nil
+	}
+	byName := make(map[string]*lazyPkgEntry, len(deps)*2)
+	for _, d := range deps {
+		entry := &lazyPkgEntry{dep: d}
+		byName[d.Url] = entry
+		if d.Alias != "" {
+			byName[d.Alias] = entry
+		}
+	}
+	getMgr := sync.OnceValues(func() (*packageManager, error) {
+		pkgCache, err := resolvePkgCacheDir(cacheDir, tmpdir)
+		if err != nil {
+			return nil, err
+		}
+		return newPackageManager(pkgCache), nil
+	})
+	return func(ctx context.Context, pkg string) (fs.FS, error) {
+		entry := byName[pkg]
+		if entry == nil {
+			return nil, nil
+		}
+		entry.once.Do(func() {
+			fsys, isLocal, err := resolveLocalDep(root, doc.VendorPath, entry.dep)
+			if !isLocal {
+				var pm *packageManager
+				pm, err = getMgr()
+				if err == nil {
+					fsys, err = pm.ensureGitPkg(ctx, entry.dep.Url, entry.dep.Version)
+					if err != nil {
+						err = fmt.Errorf("%s couldn't be fetched: %w", entry.dep.Url, err)
+					}
+				}
+			}
+			entry.fsys = fsys
+			entry.err = err
+		})
+		return entry.fsys, entry.err
+	}
 }
 
 func newPackageManager(cacheRoot string) *packageManager {
@@ -131,29 +221,28 @@ func (p *packageManager) retrievePackages(ctx context.Context, root string, doc 
 		return packages, nil
 	}
 
-	if doc.VendorPath != "" {
-		vendorRoot := filepath.Join(root, filepath.FromSlash(doc.VendorPath))
-		for _, d := range deps {
-			dir := filepath.Join(vendorRoot, filepath.FromSlash(d.Url))
-			rel, err := filepath.Rel(vendorRoot, dir)
-			if err != nil || !filepath.IsLocal(rel) {
-				return nil, fmt.Errorf("vendored path for %s escapes vendor_path", d.Url)
-			}
-			if err := isDir(dir); err != nil {
-				return nil, fmt.Errorf("vendored %w", err)
-			}
-			f := os.DirFS(dir)
+	var remoteDeps []*Dependency
+	for _, d := range deps {
+		f, isLocal, err := resolveLocalDep(root, doc.VendorPath, d)
+		if err != nil {
+			return nil, err
+		}
+		if isLocal {
 			packages[d.Url] = f
 			if d.Alias != "" {
 				packages[d.Alias] = f
 			}
+			continue
 		}
+		remoteDeps = append(remoteDeps, d)
+	}
+	if len(remoteDeps) == 0 {
 		return packages, nil
 	}
 
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(p.pkgConcurrency)
-	for _, d := range deps {
+	for _, d := range remoteDeps {
 		eg.Go(func() error {
 			f, err := p.ensureGitPkg(ctx, d.Url, d.Version)
 			if err != nil {
