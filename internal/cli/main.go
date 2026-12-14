@@ -73,6 +73,7 @@ func Main(ctx context.Context, args []string) error {
 		&fixCmd{},
 		&testCmd{},
 		&docCmd{},
+		&updateCmd{},
 		&versionCmd{},
 		&helpCmd{},
 	}

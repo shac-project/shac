@@ -473,29 +473,33 @@ func loadDocument(root, config string, doc *Document) (bool, error) {
 	configExists := false
 	if b, err = os.ReadFile(absConfig); err == nil {
 		configExists = true
-		// First parse the config file ignoring unknown fields and check only
-		// min_shac_version, so users get an "unsupported version" error if they
-		// set fields that are only available in a later version of shac (as
-		// long as min_shac_version is set appropriately).
-		opts := prototext.UnmarshalOptions{DiscardUnknown: true}
-		if err = opts.Unmarshal(b, doc); err != nil {
-			return false, err
-		}
-		if err = doc.CheckVersion(); err != nil {
-			return false, err
-		}
-		// Parse the config file again, failing on any unknown fields.
-		opts.DiscardUnknown = false
-		if err = opts.Unmarshal(b, doc); err != nil {
+		if err = parseDocument(b, doc); err != nil {
 			return false, err
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return false, err
-	}
-	if err = doc.Validate(); err != nil {
+	} else if err = doc.Validate(); err != nil {
 		return false, err
 	}
 	return configExists, nil
+}
+
+// parseDocument unmarshals and validates a shac.textproto file. It first
+// ignores unknown fields to check min_shac_version, so users get an
+// "unsupported version" error when a config uses fields from a newer shac.
+func parseDocument(b []byte, doc *Document) error {
+	opts := prototext.UnmarshalOptions{DiscardUnknown: true}
+	if err := opts.Unmarshal(b, doc); err != nil {
+		return err
+	}
+	if err := doc.CheckVersion(); err != nil {
+		return err
+	}
+	opts.DiscardUnknown = false
+	if err := opts.Unmarshal(b, doc); err != nil {
+		return err
+	}
+	return doc.Validate()
 }
 
 // resolveVars returns the config's declared vars with their defaults,

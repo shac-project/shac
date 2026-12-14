@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,7 @@ func TestMainHelp(t *testing.T) {
 		{[]string{"shac", "fmt", "--help"}, "Usage of shac fmt:\n"},
 		{[]string{"shac", "doc", "--help"}, "Usage of shac doc:\n"},
 		{[]string{"shac", "test", "--help"}, "Usage of shac test:\n"},
+		{[]string{"shac", "update", "--help"}, "Usage of shac update:\n"},
 		{[]string{"shac", "version", "--help"}, "Usage of shac version:\n"},
 	}
 	for i, line := range data {
@@ -279,6 +281,157 @@ func TestMainTest_JSONOutput(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(testCaseResult{}, "Duration")); diff != "" {
 		t.Fatalf("Unexpected json results (-want +got):\n%s", diff)
+	}
+}
+
+func TestMainUpdate_JSONOutput(t *testing.T) {
+	t.Parallel()
+	const (
+		oldSHA = "1111111111111111111111111111111111111111"
+		newSHA = "2222222222222222222222222222222222222222"
+	)
+	root := t.TempDir()
+	writeFile(t, root, "shac.textproto", ""+
+		"requirements {\n"+
+		"  direct {\n"+
+		"    url: \"example.com/foo\"\n"+
+		"    alias: \"foo\"\n"+
+		"    version: \""+oldSHA+"\"\n"+
+		"  }\n"+
+		"}\n")
+	jsonPath := filepath.Join(root, "updates.json")
+	if err := Main(t.Context(), []string{
+		"shac", "update", "--quiet", "--version", newSHA, "--json-output", jsonPath, "-C", root, "foo",
+	}); err != nil {
+		t.Fatalf("shac update failed: %s", err)
+	}
+
+	b, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("failed to read json output: %s", err)
+	}
+	var got []engine.DependencyUpdate
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("failed to unmarshal json output: %s\n%s", err, b)
+	}
+	want := []engine.DependencyUpdate{
+		{
+			URL:        "example.com/foo",
+			Alias:      "foo",
+			OldVersion: oldSHA,
+			NewVersion: newSHA,
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("JSON output mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestMainUpdate_OutputAndBadJSONPath(t *testing.T) {
+	// Not parallel because this test swaps the package-level updateOut writer.
+	const (
+		oldSHA = "1111111111111111111111111111111111111111"
+		newSHA = "2222222222222222222222222222222222222222"
+	)
+	var buf bytes.Buffer
+	origOut := updateOut
+	updateOut = &buf
+	t.Cleanup(func() { updateOut = origOut })
+
+	// 0 remote dependencies prints an explicit message.
+	emptyRoot := t.TempDir()
+	writeFile(t, emptyRoot, "shac.textproto", "")
+	if err := Main(t.Context(), []string{"shac", "update", "-C", emptyRoot}); err != nil {
+		t.Fatalf("shac update on empty config failed: %s", err)
+	}
+	if diff := cmp.Diff("no remote dependencies to update\n", buf.String()); diff != "" {
+		t.Fatalf("unexpected stdout (-want +got):\n%s", diff)
+	}
+
+	root := t.TempDir()
+	origConfig := "" +
+		"requirements {\n" +
+		"  direct {\n" +
+		"    url: \"example.com/foo\"\n" +
+		"    alias: \"foo\"\n" +
+		"    version: \"" + oldSHA + "\"\n" +
+		"  }\n" +
+		"}\n"
+	writeFile(t, root, "shac.textproto", origConfig)
+
+	// Bad --json-output path fails before modifying shac.textproto.
+	badJSONPath := filepath.Join(root, "does-not-exist", "updates.json")
+	if err := Main(t.Context(), []string{
+		"shac", "update", "--version", newSHA, "--json-output", badJSONPath, "-C", root, "foo",
+	}); err == nil {
+		t.Fatal("expected error for unwritable --json-output path")
+	}
+	gotConfig, err := os.ReadFile(filepath.Join(root, "shac.textproto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(origConfig, string(gotConfig)); diff != "" {
+		t.Fatalf("shac.textproto was modified despite bad --json-output (-want +got):\n%s", diff)
+	}
+
+	// Failing engine.Update removes a newly created --json-output file and
+	// does not truncate a pre-existing file.
+	newJSONPath := filepath.Join(root, "new-updates.json")
+	if err := Main(t.Context(), []string{
+		"shac", "update", "--version", "not-a-sha", "--json-output", newJSONPath, "-C", root, "foo",
+	}); err == nil {
+		t.Fatal("expected error for invalid --version")
+	}
+	if _, err := os.Stat(newJSONPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected newly created json-output to be removed on failure, stat err: %s", err)
+	}
+
+	existingJSONPath := filepath.Join(root, "existing.json")
+	const existingContent = "existing content that is longer than typical output\n"
+	writeFile(t, root, "existing.json", existingContent)
+	if err := Main(t.Context(), []string{
+		"shac", "update", "--version", "not-a-sha", "--json-output", existingJSONPath, "-C", root, "foo",
+	}); err == nil {
+		t.Fatal("expected error for invalid --version")
+	}
+	gotExisting, err := os.ReadFile(existingJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(existingContent, string(gotExisting)); diff != "" {
+		t.Fatalf("existing --json-output file was modified on failure (-want +got):\n%s", diff)
+	}
+
+	// Succeeding update truncates and overwrites a pre-existing --json-output file.
+	buf.Reset()
+	if err := Main(t.Context(), []string{
+		"shac", "update", "--version", newSHA, "--json-output", existingJSONPath, "-C", root, "foo",
+	}); err != nil {
+		t.Fatalf("shac update failed: %s", err)
+	}
+	var gotUpdates []engine.DependencyUpdate
+	gotExisting, err = os.ReadFile(existingJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(gotExisting, &gotUpdates); err != nil {
+		t.Fatalf("overwritten --json-output is not valid JSON: %s\n%s", err, gotExisting)
+	}
+	wantUpdated := "example.com/foo: " + oldSHA[:12] + " -> " + newSHA[:12] + "\n"
+	if diff := cmp.Diff(wantUpdated, buf.String()); diff != "" {
+		t.Fatalf("unexpected stdout for update (-want +got):\n%s", diff)
+	}
+
+	// Running again when already at newSHA prints "already at".
+	buf.Reset()
+	if err := Main(t.Context(), []string{
+		"shac", "update", "--version", newSHA, "-C", root, "foo",
+	}); err != nil {
+		t.Fatalf("shac update (already up to date) failed: %s", err)
+	}
+	wantUpToDate := "example.com/foo: already at " + newSHA[:12] + "\n"
+	if diff := cmp.Diff(wantUpToDate, buf.String()); diff != "" {
+		t.Fatalf("unexpected stdout for up-to-date (-want +got):\n%s", diff)
 	}
 }
 
