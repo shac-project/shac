@@ -9,8 +9,11 @@ writing and running static analysis checks in Starlark. The CLI entry point is
 
 - `./scripts/tests.sh` runs tests, linting, and benchmarks. `go test ./...` is
   fine for faster iteration.
-- This repo dogfoods shac: run `go run . check` (and `go run . fmt` to apply
-  fixes) before finishing.
+- This repo dogfoods shac: run `go run . check`, `go run . test`, and
+  `go run . fmt` (or `go run . fix`) before finishing.
+- Starlark checks in `checks/` should have unit tests in a sibling
+  `*_test.star` file executed by `go run . test` (see `doc/stdlib.md` for the
+  predeclared `testing` and `asserts` modules).
 - If your `go` switches toolchains via `GOTOOLCHAIN`, `go run . check` fails
   inside the nsjail sandbox with `Couldn't mount '/usr/bin/go'`. Put the
   selected toolchain first on `PATH` and pin it:
