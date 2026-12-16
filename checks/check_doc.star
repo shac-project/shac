@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//doc/stdlib.star", doc_check = "check", doc_ctx = "ctx", doc_shac = "shac")
+load("//doc/stdlib.star", doc_check = "check", doc_ctx = "ctx", doc_edit = "edit", doc_shac = "shac")
 
 a_check = shac.check(lambda ctx: None, name = "a_check")
+an_edit = shac.edit("", line = 1, col = 1, end_line = 1, end_col = 1)
 
 def check_docs(ctx):
     """Validates that structs in //doc/stdlib.star are up-to-date.
@@ -34,6 +35,7 @@ def check_docs(ctx):
         (ctx, doc_ctx),
         (shac, doc_shac),
         (a_check, doc_check),
+        (an_edit, doc_edit),
     ]
     for actual, documented in pairs:
         want = _struct_signature(actual)

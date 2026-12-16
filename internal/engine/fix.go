@@ -617,9 +617,9 @@ func newFindingCollector(minLevel Level, quiet, rerun bool) *findingCollector {
 
 var _ Report = (*findingCollector)(nil)
 
-func (c *findingCollector) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error {
+func (c *findingCollector) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error {
 	if c.tee != nil {
-		if err := c.tee.EmitFinding(ctx, check, level, message, root, file, s, replacements, props); err != nil {
+		if err := c.tee.EmitFinding(ctx, check, level, message, root, file, s, replacements, edits, props); err != nil {
 			return err
 		}
 	}
@@ -733,9 +733,9 @@ func (r *recorder) replay(ctx context.Context, report Report) error {
 	return nil
 }
 
-func (r *recorder) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error {
+func (r *recorder) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error {
 	r.record(func(ctx context.Context, report Report) error {
-		return report.EmitFinding(ctx, check, level, message, root, file, s, replacements, props)
+		return report.EmitFinding(ctx, check, level, message, root, file, s, replacements, edits, props)
 	})
 	return nil
 }

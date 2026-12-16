@@ -225,7 +225,7 @@ func TestSarifReportMultibyteColumns(t *testing.T) {
 				if err := sr.EmitCommitMessageFinding(ctx, "my-check", engine.Warning, "msg", "deadbeef", tc.commitMessage, tc.span, nil); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := sr.EmitFinding(ctx, "my-check", engine.Warning, "msg", root, "foo.md", tc.span, []string{"!"}, nil); err != nil {
+			} else if err := sr.EmitFinding(ctx, "my-check", engine.Warning, "msg", root, "foo.md", tc.span, []string{"!"}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := sr.Close(); err != nil {

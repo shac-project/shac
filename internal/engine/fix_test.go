@@ -1010,15 +1010,15 @@ func TestFindingCollector_Logging(t *testing.T) {
 	start := time.Now()
 	fc.CheckCompleted(ctx, "clean_check", start, 12300*time.Microsecond, Nothing, nil)
 
-	if err := fc.EmitFinding(ctx, "one_fix", Error, "msg", "", "a.txt", Span{Start: Cursor{Line: 1}}, []string{"x"}, nil); err != nil {
+	if err := fc.EmitFinding(ctx, "one_fix", Error, "msg", "", "a.txt", Span{Start: Cursor{Line: 1}}, []string{"x"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	fc.CheckCompleted(ctx, "one_fix", start, 45*time.Millisecond, Error, nil)
 
-	if err := fc.EmitFinding(ctx, "two_fixes", Warning, "msg1", "", "a.txt", Span{Start: Cursor{Line: 1}}, []string{"x"}, nil); err != nil {
+	if err := fc.EmitFinding(ctx, "two_fixes", Warning, "msg1", "", "a.txt", Span{Start: Cursor{Line: 1}}, []string{"x"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := fc.EmitFinding(ctx, "two_fixes", Warning, "msg2", "", "a.txt", Span{Start: Cursor{Line: 2}}, []string{"y"}, nil); err != nil {
+	if err := fc.EmitFinding(ctx, "two_fixes", Warning, "msg2", "", "a.txt", Span{Start: Cursor{Line: 2}}, []string{"y"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	fc.CheckCompleted(ctx, "two_fixes", start, 120*time.Millisecond, Warning, nil)

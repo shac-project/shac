@@ -517,6 +517,7 @@ func testingFinding(ctx context.Context, s *shacState, name string, args starlar
 	var argendLine starlark.Int
 	var argendCol starlark.Int
 	var argreplacements starlark.Sequence
+	var argedits starlark.Value
 	var argproperties = findingsPropertyBag{
 		allowedProperties: s.allowedFindingsProperties,
 	}
@@ -532,6 +533,7 @@ func testingFinding(ctx context.Context, s *shacState, name string, args starlar
 		"replacements??", &argreplacements,
 		"properties??", &argproperties,
 		"commit_hash?", &argcommitHash,
+		"edits??", &argedits,
 	); err != nil {
 		return nil, err
 	}
@@ -550,6 +552,19 @@ func testingFinding(ctx context.Context, s *shacState, name string, args starlar
 			return nil, fmt.Errorf("for parameter \"replacements\": got %s, want sequence of str", argreplacements.Type())
 		}
 	}
+	var edits []Edit
+	if argedits != nil {
+		edits, err = parseEdits(argedits)
+		if err != nil {
+			return nil, err
+		}
+		if err = validateNonOverlappingEdits(edits); err != nil {
+			return nil, err
+		}
+	}
+	if len(replacements) > 0 && len(edits) > 0 {
+		return nil, errors.New("for parameter \"edits\": cannot specify both \"replacements\" and \"edits\"")
+	}
 	return newFindingStruct(
 		string(argmessage),
 		string(arglevel),
@@ -559,15 +574,20 @@ func testingFinding(ctx context.Context, s *shacState, name string, args starlar
 		span.End.Line,
 		span.End.Col,
 		replacements,
+		edits,
 		argproperties.unpackedProperties,
 		string(argcommitHash),
 	), nil
 }
 
-func newFindingStruct(message, level, filepath string, line, col, endLine, endCol int, replacements []string, props map[string]string, commitHash string) starlark.Value {
+func newFindingStruct(message, level, filepath string, line, col, endLine, endCol int, replacements []string, edits []Edit, props map[string]string, commitHash string) starlark.Value {
 	replTuple := make(starlark.Tuple, len(replacements))
 	for i, r := range replacements {
 		replTuple[i] = starlark.String(r)
+	}
+	editTuple := make(starlark.Tuple, len(edits))
+	for i, e := range edits {
+		editTuple[i] = &edit{e: e}
 	}
 	propsDict := starlark.NewDict(len(props))
 	if len(props) > 0 {
@@ -584,6 +604,7 @@ func newFindingStruct(message, level, filepath string, line, col, endLine, endCo
 	res := toValue("finding", starlark.StringDict{
 		"col":          starlark.MakeInt(col),
 		"commit_hash":  starlark.String(commitHash),
+		"edits":        editTuple,
 		"end_col":      starlark.MakeInt(endCol),
 		"end_line":     starlark.MakeInt(endLine),
 		"filepath":     starlark.String(filepath),
@@ -1019,7 +1040,7 @@ func newTestReport(subdir string) *testReport {
 	}
 }
 
-func (r *testReport) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error {
+func (r *testReport) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error {
 	// The engine reports finding paths relative to the project root, but
 	// tests assert on paths relative to the check's own directory.
 	if r.subdir != "" {
@@ -1036,6 +1057,7 @@ func (r *testReport) EmitFinding(ctx context.Context, check string, level Level,
 		s.End.Line,
 		s.End.Col,
 		replacements,
+		edits,
 		props,
 		"",
 	))
@@ -1060,6 +1082,7 @@ func (r *testReport) EmitCommitMessageFinding(ctx context.Context, check string,
 		s.Start.Col,
 		s.End.Line,
 		s.End.Col,
+		nil,
 		nil,
 		props,
 		commitHash,

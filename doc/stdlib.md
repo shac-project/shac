@@ -24,6 +24,7 @@ options](https://pkg.go.dev/go.starlark.net/syntax#FileOptions) are enabled:
 
 - [shac](#shac)
 - [check](#check)
+- [edit](#edit)
 - [ctx](#ctx)
 - [dir](#dir)
 - [fail](#fail)
@@ -42,6 +43,7 @@ Fields:
 
 - check
 - commit_hash
+- edit
 - register_check
 - version
 
@@ -73,6 +75,47 @@ shac.register_check(fail_often)
 * **impl**: Starlark function that is called back to implement the check. The callback must accept one ctx(...) argument and return None.
 * **name**: (optional) Name of the check. Defaults to the callback function name.
 * **formatter**: (optional) Whether the check is a formatter. If set to True, the formatter will be run and have its results written to disk by `shac fmt`.
+
+## shac.edit
+
+Constructs an immutable edit object for use with `ctx.emit.finding(edits = ...)`.
+
+An edit describes a single text replacement at a specific span within the
+finding's file. If all span fields are omitted (or None), the edit replaces
+the entire file.
+
+`line`, `col`, `end_line`, and `end_col` are keyword-only and follow the
+same 1-based span rules as `ctx.emit.finding()`, except explicit `0` is
+rejected (omit the argument or pass `None` instead).
+
+### Example
+
+```python
+def cb(ctx):
+    ctx.emit.finding(
+        level = "error",
+        message = "Pass by value and std::move",
+        filepath = "foo.cc",
+        line = 12,
+        edits = [
+            shac.edit("#include <utility>\n", line = 1, col = 1, end_col = 1),
+            shac.edit("std::move(s)", line = 12, col = 18, end_col = 19),
+        ],
+    )
+```
+
+### Arguments
+
+* **replacement**: Replacement text string.
+* **line**: (optional) Line where the edit should start. 1 based.
+* **col**: (optional) Column where the edit should start, as a 1-based byte offset. Requires `line`.
+* **end_line**: (optional) Line where the edit should end, inclusive. 1 based. Requires `line` and must be >= `line`. Defaults to `line` when `line` is set.
+* **end_col**: (optional) Column where the edit should end, as a 1-based exclusive byte offset. Requires `col`, and must be >= `col` when `end_line == line`.
+
+### Returns
+
+A `shac.edit` object with read-only `line`, `col`, `end_line`, `end_col`,
+and `replacement` fields (unset span fields are `None`).
 
 ## shac.register_check
 
@@ -169,6 +212,39 @@ shac.register_check(check_with_bad_name.with_name("better_name"))
 ### Arguments
 
 * **name**: The new name of the check.
+
+## edit
+
+edit is the object returned by shac.edit().
+
+Fields:
+
+- col
+- end_col
+- end_line
+- line
+- replacement
+
+## edit.col
+
+1-based start column as a byte offset, or None if unset.
+
+## edit.end_col
+
+1-based exclusive end column as a byte offset, or None if unset.
+
+## edit.end_line
+
+1-based inclusive end line (defaults to line when line is set), or None
+for a whole-file edit.
+
+## edit.line
+
+1-based start line, or None for a whole-file edit.
+
+## edit.replacement
+
+Replacement text for the edit span.
 
 ## ctx
 
@@ -267,17 +343,36 @@ def cb(ctx):
 shac.register_check(cb)
 ```
 
+A finding with a multi-location fix made of several non-overlapping edits:
+
+```python
+def cb(ctx):
+    ctx.emit.finding(
+        level="error",
+        message="Missing import for foo",
+        filepath="main.py",
+        line=10,
+        edits=[
+            shac.edit("import foo\n", line=1, col=1, end_col=1),
+            shac.edit("foo.bar()", line=10, col=5, end_col=10),
+        ],
+    )
+
+shac.register_check(cb)
+```
+
 ### Arguments
 
 * **level**: One of "notice", "warning" or "error".
-* **message**: Message of the finding. May be omitted for checks marked with formatter=True, as long as filepath is specified, level is "error", and replacements has a length of 1.
+* **message**: Message of the finding. May be omitted for checks marked with formatter=True, as long as filepath is specified and either replacements has a length of 1 or edits is non-empty.
 * **filepath**: (optional) Path to the source file to annotate.
 * **line**: (optional) Line where the finding should start. 1 based.
 * **col**: (optional) Column where the finding should start, as a 1-based byte offset.
 * **end_line**: (optional) Line where the finding should end if it represents a span, inclusive. 1 based.
 * **end_col**: (optional) Column where the finding should end if it represents a span, as a 1-based exclusive byte offset.
-* **replacements**: (optional) A sequence of str, representing possible replacement suggestions. The sequence can be a list or a tuple. The replacements apply to the entire file if no span is specified for the finding. Replacements that apply to entire lines should include trailing newlines, unless the line should be removed.
+* **replacements**: (optional) A sequence of str, representing possible replacement suggestions. The sequence can be a list or a tuple. The replacements apply to the entire file if no span is specified for the finding. Replacements that apply to entire lines should include trailing newlines, unless the line should be removed. Mutually exclusive with edits.
 * **properties**: (optional) A dictionary with str keys, additional key-value metadata that may be interpreted by downstream tooling.
+* **edits**: (optional) A list or tuple of `shac.edit()` objects representing a single atomic fix composed of one or more non-overlapping edits within `filepath`, independent of the finding's own span. Requires `filepath`. Overlapping edits (including a whole-file edit combined with any other edit, and two zero-length insertions at the same position) are rejected; adjacent disjoint spans are allowed. Mutually exclusive with replacements.
 
 ## ctx.emit.commit_message_finding
 
@@ -1450,9 +1545,10 @@ def test_no_tabs():
 * **col**: (optional) 1-based start column, as a byte offset.
 * **end_line**: (optional) 1-based end line.
 * **end_col**: (optional) 1-based exclusive end column, as a byte offset.
-* **replacements**: (optional) Sequence of replacement strings.
+* **replacements**: (optional) Sequence of replacement strings. Mutually exclusive with edits.
 * **properties**: (optional) Dict of finding properties.
 * **commit_hash**: (optional) Commit hash for commit message findings.
+* **edits**: (optional) List or tuple of `shac.edit()` objects. Mutually exclusive with replacements.
 
 ### Returns
 

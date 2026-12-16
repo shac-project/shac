@@ -31,6 +31,7 @@ func getShac() starlark.StringDict {
 	return starlark.StringDict{
 		"check":          newBuiltin("shac.check", shacCheck),
 		"commit_hash":    starlark.String(getCommitHash()),
+		"edit":           newBuiltin("shac.edit", shacEdit),
 		"register_check": starlark.NewBuiltin("shac.register_check", shacRegisterCheckBuiltin),
 		"version": starlark.Tuple{
 			starlark.MakeInt(Version[0]), starlark.MakeInt(Version[1]), starlark.MakeInt(Version[2]),

@@ -62,6 +62,50 @@ def _shac_check(impl, name = None, formatter = False):
     """
     pass
 
+def _shac_edit(replacement, *, line = None, col = None, end_line = None, end_col = None):
+    """Constructs an immutable edit object for use with `ctx.emit.finding(edits = ...)`.
+
+    An edit describes a single text replacement at a specific span within the
+    finding's file. If all span fields are omitted (or None), the edit replaces
+    the entire file.
+
+    `line`, `col`, `end_line`, and `end_col` are keyword-only and follow the
+    same 1-based span rules as `ctx.emit.finding()`, except explicit `0` is
+    rejected (omit the argument or pass `None` instead).
+
+    Example:
+      ```python
+      def cb(ctx):
+          ctx.emit.finding(
+              level = "error",
+              message = "Pass by value and std::move",
+              filepath = "foo.cc",
+              line = 12,
+              edits = [
+                  shac.edit("#include <utility>\\n", line = 1, col = 1, end_col = 1),
+                  shac.edit("std::move(s)", line = 12, col = 18, end_col = 19),
+              ],
+          )
+      ```
+
+    Args:
+      replacement: Replacement text string.
+      line: (optional) Line where the edit should start. 1 based.
+      col: (optional) Column where the edit should start, as a 1-based byte
+        offset. Requires `line`.
+      end_line: (optional) Line where the edit should end, inclusive. 1 based.
+        Requires `line` and must be >= `line`. Defaults to `line` when `line`
+        is set.
+      end_col: (optional) Column where the edit should end, as a 1-based
+        exclusive byte offset. Requires `col`, and must be >= `col` when
+        `end_line == line`.
+
+    Returns:
+      A `shac.edit` object with read-only `line`, `col`, `end_line`, `end_col`,
+      and `replacement` fields (unset span fields are `None`).
+    """
+    pass
+
 def _shac_register_check(check):
     """Registers a shac check.
 
@@ -103,6 +147,7 @@ shac = struct(
     check = _shac_check,
     # The git hash of shac.git where shac was built.
     commit_hash = "<hash>",
+    edit = _shac_edit,
     register_check = _shac_register_check,
     # The semver version number of shac.
     version = (0, 0, 1),
@@ -167,9 +212,24 @@ check = struct(
     with_name = _check_with_name,
 )
 
+# edit is the object returned by shac.edit().
+edit = struct(
+    # 1-based start column as a byte offset, or None if unset.
+    col = 1,
+    # 1-based exclusive end column as a byte offset, or None if unset.
+    end_col = 1,
+    # 1-based inclusive end line (defaults to line when line is set), or None
+    # for a whole-file edit.
+    end_line = 1,
+    # 1-based start line, or None for a whole-file edit.
+    line = 1,
+    # Replacement text for the edit span.
+    replacement = "",
+)
+
 ## Methods inside ctx object.
 
-def _ctx_emit_finding(level, message, filepath = None, line = None, col = None, end_line = None, end_col = None, replacements = None, properties = None):
+def _ctx_emit_finding(level, message, filepath = None, line = None, col = None, end_line = None, end_col = None, replacements = None, properties = None, edits = None):
     """Emits a finding from the current check.
 
     Example:
@@ -240,11 +300,29 @@ def _ctx_emit_finding(level, message, filepath = None, line = None, col = None, 
       shac.register_check(cb)
       ```
 
+      A finding with a multi-location fix made of several non-overlapping edits:
+
+      ```python
+      def cb(ctx):
+          ctx.emit.finding(
+              level="error",
+              message="Missing import for foo",
+              filepath="main.py",
+              line=10,
+              edits=[
+                  shac.edit("import foo\\n", line=1, col=1, end_col=1),
+                  shac.edit("foo.bar()", line=10, col=5, end_col=10),
+              ],
+          )
+
+      shac.register_check(cb)
+      ```
+
     Args:
       level: One of "notice", "warning" or "error".
       message: Message of the finding. May be omitted for checks marked with
-        formatter=True, as long as filepath is specified, level is "error", and
-        replacements has a length of 1.
+        formatter=True, as long as filepath is specified and either replacements
+        has a length of 1 or edits is non-empty.
       filepath: (optional) Path to the source file to annotate.
       line: (optional) Line where the finding should start. 1 based.
       col: (optional) Column where the finding should start, as a 1-based byte
@@ -257,9 +335,17 @@ def _ctx_emit_finding(level, message, filepath = None, line = None, col = None, 
         replacement suggestions. The sequence can be a list or a tuple. The
         replacements apply to the entire file if no span is specified for the
         finding. Replacements that apply to entire lines should include trailing
-        newlines, unless the line should be removed.
+        newlines, unless the line should be removed. Mutually exclusive with
+        edits.
       properties: (optional) A dictionary with str keys, additional key-value
         metadata that may be interpreted by downstream tooling.
+      edits: (optional) A list or tuple of `shac.edit()` objects representing a
+        single atomic fix composed of one or more non-overlapping edits within
+        `filepath`, independent of the finding's own span. Requires `filepath`.
+        Overlapping edits (including a whole-file edit combined with any other
+        edit, and two zero-length insertions at the same position) are rejected;
+        adjacent disjoint spans are allowed. Mutually exclusive with
+        replacements.
     """
     pass
 
@@ -1415,7 +1501,8 @@ def _testing_finding(
         end_col = 0,
         replacements = (),
         properties = None,
-        commit_hash = ""):
+        commit_hash = "",
+        edits = ()):
     """Constructs a finding struct for comparing against testing.run().findings.
 
     Example:
@@ -1449,9 +1536,12 @@ def _testing_finding(
       col: (optional) 1-based start column, as a byte offset.
       end_line: (optional) 1-based end line.
       end_col: (optional) 1-based exclusive end column, as a byte offset.
-      replacements: (optional) Sequence of replacement strings.
+      replacements: (optional) Sequence of replacement strings. Mutually
+        exclusive with edits.
       properties: (optional) Dict of finding properties.
       commit_hash: (optional) Commit hash for commit message findings.
+      edits: (optional) List or tuple of `shac.edit()` objects. Mutually
+        exclusive with replacements.
 
     Returns:
       A finding struct matching the elements of testing.run().findings.

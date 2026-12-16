@@ -131,7 +131,7 @@ func (l *luci) Close() error {
 	return l.eg.Wait()
 }
 
-func (l *luci) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, props map[string]string) error {
+func (l *luci) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, edits []engine.Edit, props map[string]string) error {
 	r := l.getTestResult(check)
 
 	overview := overviewString(false, unknownAnsi, check, level, message, root, file, s, replacements, nil)

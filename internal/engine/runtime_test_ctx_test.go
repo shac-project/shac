@@ -1192,7 +1192,7 @@ func TestRunTests_RunfilesSymlinkTree(t *testing.T) {
 
 type testNoopReport struct{}
 
-func (testNoopReport) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error {
+func (testNoopReport) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error {
 	return nil
 }
 

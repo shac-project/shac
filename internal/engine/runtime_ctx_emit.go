@@ -39,6 +39,7 @@ func ctxEmitFinding(ctx context.Context, s *shacState, name string, args starlar
 	var argendCol starlark.Int
 	var argendLine starlark.Int
 	var argreplacements starlark.Sequence
+	var argedits starlark.Value
 	var argproperties = findingsPropertyBag{
 		allowedProperties: s.allowedFindingsProperties,
 	}
@@ -56,6 +57,7 @@ func ctxEmitFinding(ctx context.Context, s *shacState, name string, args starlar
 		"end_col??", &argendCol,
 		"replacements??", &argreplacements,
 		"properties??", &argproperties,
+		"edits??", &argedits,
 	); err != nil {
 		return err
 	}
@@ -85,11 +87,27 @@ func ctxEmitFinding(ctx context.Context, s *shacState, name string, args starlar
 			return fmt.Errorf("for parameter \"replacements\": excessive number (%d) of replacements", len(replacements))
 		}
 	}
+	var edits []Edit
+	if argedits != nil {
+		if file == "" {
+			return errors.New("for parameter \"edits\": \"filepath\" must be specified")
+		}
+		edits, err = parseEdits(argedits)
+		if err != nil {
+			return err
+		}
+		if err = validateNonOverlappingEdits(edits); err != nil {
+			return err
+		}
+	}
+	if len(replacements) > 0 && len(edits) > 0 {
+		return errors.New("for parameter \"edits\": cannot specify both \"replacements\" and \"edits\"")
+	}
 
 	c := ctxCheck(ctx)
 	message := string(argmessage)
 	if len(message) == 0 {
-		if c.formatter && file != "" && len(replacements) == 1 {
+		if c.formatter && file != "" && (len(replacements) == 1 || len(edits) > 0) {
 			// If the check is a formatter, and the finding would be fixed by
 			// `shac fmt`, let users omit `message` as long as `file` is
 			// specified, since `message` will always look something like the
@@ -125,7 +143,7 @@ func ctxEmitFinding(ctx context.Context, s *shacState, name string, args starlar
 		root = filepath.FromSlash(s.root)
 		file = path.Join(s.subdir, file)
 	}
-	if err := s.r.EmitFinding(ctx, c.name, level, message, root, file, span, replacements, props); err != nil {
+	if err := s.r.EmitFinding(ctx, c.name, level, message, root, file, span, replacements, edits, props); err != nil {
 		return fmt.Errorf("failed to emit: %w", err)
 	}
 	return nil
@@ -230,21 +248,26 @@ func parseSpan(argline, argcol, argendLine, argendCol starlark.Int) (Span, error
 	} else if span.End.Col <= -1 {
 		return span, fmt.Errorf("for parameter \"end_col\": got %s, line are 1 based", argendCol)
 	}
+	return validateSpan(span)
+}
+
+func validateSpan(span Span) (Span, error) {
 	if span.Start.Col == 0 && span.End.Col > 0 {
 		return span, errors.New("for parameter \"end_col\": \"col\" must be specified")
 	}
 
 	if span.Start.Line > 0 {
+		if span.End.Line == 0 && span.End.Col > 0 {
+			// If end_col is set but end_line is unset, assume that end_line is
+			// equal to line.
+			span.End.Line = span.Start.Line
+		}
 		if span.End.Line > 0 {
 			if span.End.Line < span.Start.Line {
 				return span, fmt.Errorf("for parameter \"end_line\": \"end_line\" (%d) must be greater than or equal to \"line\" (%d)", span.End.Line, span.Start.Line)
 			} else if span.End.Line == span.Start.Line && span.End.Col > 0 && span.End.Col < span.Start.Col {
 				return span, fmt.Errorf("for parameter \"end_col\": \"end_col\" (%d) must be greater than or equal to \"col\" (%d)", span.End.Col, span.Start.Col)
 			}
-		} else if span.End.Col > 0 {
-			// If end_col is set but end_line is unset, assume that end_line is
-			// equal to line.
-			span.End.Line = span.Start.Line
 		}
 	} else {
 		if span.End.Line > 0 {

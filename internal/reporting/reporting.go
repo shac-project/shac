@@ -109,10 +109,10 @@ func (s *synchronized) Close() error {
 	return s.r.Close()
 }
 
-func (s *synchronized) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, span engine.Span, replacements []string, props map[string]string) error {
+func (s *synchronized) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, span engine.Span, replacements []string, edits []engine.Edit, props map[string]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.r.EmitFinding(ctx, check, level, message, root, file, span, replacements, props)
+	return s.r.EmitFinding(ctx, check, level, message, root, file, span, replacements, edits, props)
 }
 
 func (s *synchronized) EmitCommitMessageFinding(ctx context.Context, check string, level engine.Level, message string, commitHash string, commitMessage string, span engine.Span, props map[string]string) error {
@@ -169,7 +169,7 @@ func (b *basic) Close() error {
 	return nil
 }
 
-func (b *basic) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, props map[string]string) error {
+func (b *basic) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, edits []engine.Edit, props map[string]string) error {
 	_, err := fmt.Fprintln(b.out, overviewString(false, unknownAnsi, check, level, message, root, file, s, replacements, props))
 	return err
 }
@@ -224,7 +224,7 @@ func (g *github) Close() error {
 	return nil
 }
 
-func (g *github) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, props map[string]string) error {
+func (g *github) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, edits []engine.Edit, props map[string]string) error {
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "::%s ", level)
 	titlePrefix := "::"
@@ -332,7 +332,7 @@ func overviewString(withColor bool, color ansiCode, check string, level engine.L
 	return builder.String()
 }
 
-func (i *interactive) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, props map[string]string) error {
+func (i *interactive) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, edits []engine.Edit, props map[string]string) error {
 	c := levelColor[level]
 	_, err := fmt.Fprintln(i.out, overviewString(true, c, check, level, message, root, file, s, replacements, props))
 	if err != nil {

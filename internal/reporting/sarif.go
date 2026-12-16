@@ -60,7 +60,7 @@ var levelMap = map[engine.Level]string{
 	engine.Error:   sarif.Error,
 }
 
-func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, props map[string]string) error {
+func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, edits []engine.Edit, props map[string]string) error {
 	region := spanToRegion(s)
 
 	var fixes []*sarif.Fix

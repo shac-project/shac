@@ -88,7 +88,7 @@ func TestResultDBReporter(t *testing.T) {
 	r.CheckCompleted(
 		ctx, "passing-check", startTime, time.Second, engine.Notice, nil)
 
-	r.EmitFinding(ctx, "props-check", engine.Error, "message with props", "", "bar.py", engine.Span{}, nil, map[string]string{
+	r.EmitFinding(ctx, "props-check", engine.Error, "message with props", "", "bar.py", engine.Span{}, nil, nil, map[string]string{
 		"a": "b",
 		"c": "1",
 	})
@@ -97,7 +97,7 @@ func TestResultDBReporter(t *testing.T) {
 
 	msg := "found an issue"
 	for i := 0; i <= resultDBMaxSummaryHTMLLength; i += len(msg) {
-		r.EmitFinding(ctx, "failing-check", engine.Error, msg, "", "foo.py", engine.Span{}, nil, nil)
+		r.EmitFinding(ctx, "failing-check", engine.Error, msg, "", "foo.py", engine.Span{}, nil, nil, nil)
 	}
 	r.CheckCompleted(
 		ctx, "failing-check", startTime.Add(5*time.Second), 2*time.Second, engine.Error, nil)
@@ -199,6 +199,7 @@ func TestResultDBReporter_TagDeduplication(t *testing.T) {
 			"",
 			"foo.rs",
 			engine.Span{},
+			nil,
 			nil,
 			map[string]string{
 				"other_finding": "finding",

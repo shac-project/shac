@@ -48,22 +48,22 @@ func TestBasic(t *testing.T) {
 	r := basic{out: &buf}
 	ctx := t.Context()
 	// No context.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "", engine.Span{}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "", engine.Span{}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Only a file.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message2", "", "testdata/file.txt", engine.Span{}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message2", "", "testdata/file.txt", engine.Span{}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// File and line number. More than this is ignored.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message3", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message3", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	p := map[string]string{
 		"str1": "foo",
 		"str2": "bar",
 	}
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message4", "", "", engine.Span{}, nil, p); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message4", "", "", engine.Span{}, nil, nil, p); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.EmitArtifact(ctx, "mycheck", "", "testdata/file.txt", []byte("content")); err == nil {
@@ -113,10 +113,10 @@ func TestBasic_Quiet(t *testing.T) {
 	r := basic{out: &buf, quiet: true}
 	ctx := t.Context()
 	// Findings are always reported, whatever their level.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "testdata/file.txt", engine.Span{}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "testdata/file.txt", engine.Span{}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.EmitFinding(ctx, "badcheck", engine.Error, "message2", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "badcheck", engine.Error, "message2", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -147,40 +147,40 @@ func TestGitHub(t *testing.T) {
 	r := github{out: &buf}
 	ctx := t.Context()
 	// No context.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "", engine.Span{}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "", engine.Span{}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Only a file.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message2", "", "testdata/file.txt", engine.Span{}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message2", "", "testdata/file.txt", engine.Span{}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// File and line number.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message3", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message3", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// File, line number and column.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message4", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10, Col: 1}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message4", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10, Col: 1}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// File, two line numbers.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message5", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}, End: engine.Cursor{Line: 12}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message5", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}, End: engine.Cursor{Line: 12}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// file, start and end span on separate lines.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message6", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10, Col: 1}, End: engine.Cursor{Line: 12, Col: 2}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message6", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10, Col: 1}, End: engine.Cursor{Line: 12, Col: 2}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// handle edge cases around end column being unset despite a start column being provided
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message7", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10, Col: 1}, End: engine.Cursor{Line: 12}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message7", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10, Col: 1}, End: engine.Cursor{Line: 12}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// handle edge cases around start  column being 0 and providing an end column
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message8", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}, End: engine.Cursor{Line: 12, Col: 2}}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message8", "", "testdata/file.txt", engine.Span{Start: engine.Cursor{Line: 10}, End: engine.Cursor{Line: 12, Col: 2}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// properties
 	p := map[string]string{"foo": "bar"}
-	if err := r.EmitFinding(ctx, "mycheck", engine.Warning, "message9", "", "", engine.Span{}, nil, p); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Warning, "message9", "", "", engine.Span{}, nil, nil, p); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.EmitArtifact(ctx, "mycheck", "", "testdata/file.txt", []byte("content")); err == nil {
@@ -410,7 +410,7 @@ func TestInteractive_Finding(t *testing.T) {
 			// Note that many of the ANSI code are hacked out in ansi_test.go.
 			r := interactive{out: colorable.NewNonColorable(&buf)}
 			ctx := t.Context()
-			if err := r.EmitFinding(ctx, "mycheck", l.l, "message1", "testdata", l.filepath, l.span, nil, nil); err != nil {
+			if err := r.EmitFinding(ctx, "mycheck", l.l, "message1", "testdata", l.filepath, l.span, nil, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if err := r.Close(); err != nil {
@@ -457,7 +457,7 @@ func TestInteractive_Quiet(t *testing.T) {
 	r := interactive{out: colorable.NewNonColorable(&buf), quiet: true}
 	ctx := t.Context()
 	// Findings are always reported, whatever their level.
-	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "", engine.Span{}, nil, nil); err != nil {
+	if err := r.EmitFinding(ctx, "mycheck", engine.Notice, "message1", "", "", engine.Span{}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -500,6 +500,7 @@ func TestSARIF(t *testing.T) {
 		engine.Span{},
 		nil,
 		nil,
+		nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -518,6 +519,7 @@ func TestSARIF(t *testing.T) {
 			End:   engine.Cursor{Line: 6, Col: 2},
 		},
 		[]string{"blah", "meh"},
+		nil,
 		props,
 	); err != nil {
 		t.Fatal(err)
@@ -533,6 +535,7 @@ func TestSARIF(t *testing.T) {
 		engine.Span{
 			Start: engine.Cursor{Line: 2, Col: 3},
 		},
+		nil,
 		nil,
 		nil,
 	); err != nil {

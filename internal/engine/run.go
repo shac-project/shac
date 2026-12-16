@@ -88,6 +88,17 @@ type Span struct {
 	_ struct{}
 }
 
+// Edit represents a single text replacement at a specific span in a file.
+//
+// When Span.Start.Line is 0, the edit replaces the entire file.
+type Edit struct {
+	Span        Span
+	Replacement string
+
+	// Require keyed arguments.
+	_ struct{}
+}
+
 // FormatterFiltering specifies whether formatting or non-formatting checks will
 // be filtered out.
 type FormatterFiltering int
@@ -330,7 +341,11 @@ type Report interface {
 	// If file is set, it's a POSIX style path relative to root, which is the
 	// project root in native path style, even for checks registered by a
 	// nested shac.star file. Otherwise root is empty.
-	EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error
+	//
+	// replacements and edits are mutually exclusive: replacements lists
+	// alternative fixes for s, whereas edits lists non-overlapping edits that
+	// form a single atomic fix for file.
+	EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error
 	// EmitCommitMessageFinding emits a finding related to a commit message.
 	EmitCommitMessageFinding(ctx context.Context, check string, level Level, message string, commitHash string, commitMessage string, s Span, props map[string]string) error
 	// EmitArtifact emits an artifact by a check.

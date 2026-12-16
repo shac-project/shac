@@ -4409,7 +4409,7 @@ func TestTestDataPrint(t *testing.T) {
 		},
 		{
 			name: "dir-shac.star",
-			want: "[//dir-shac.star:15] [\"check\", \"commit_hash\", \"register_check\", \"version\"]\n",
+			want: "[//dir-shac.star:15] [\"check\", \"commit_hash\", \"edit\", \"register_check\", \"version\"]\n",
 		},
 		{
 			name: "load-diamond_dependency.star",
@@ -4812,8 +4812,8 @@ type reportNoPrint struct {
 	t testing.TB
 }
 
-func (r *reportNoPrint) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error {
-	r.t.Errorf("unexpected finding: %s: %s, %q, %s, %s, %# v, %v, %v", check, level, message, root, file, s, replacements, props)
+func (r *reportNoPrint) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error {
+	r.t.Errorf("unexpected finding: %s: %s, %q, %s, %s, %# v, %v, %v, %v", check, level, message, root, file, s, replacements, edits, props)
 	return errors.New("not implemented")
 }
 
@@ -4865,6 +4865,7 @@ type finding struct {
 	File         string
 	Span         Span
 	Replacements []string
+	Edits        []Edit
 	Properties   map[string]string
 }
 
@@ -4892,7 +4893,7 @@ type reportEmitNoPrint struct {
 	artifacts             []artifact
 }
 
-func (r *reportEmitNoPrint) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error {
+func (r *reportEmitNoPrint) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error {
 	r.mu.Lock()
 	r.findings = append(r.findings, finding{
 		Check:        check,
@@ -4902,6 +4903,7 @@ func (r *reportEmitNoPrint) EmitFinding(ctx context.Context, check string, level
 		File:         file,
 		Span:         s,
 		Replacements: replacements,
+		Edits:        edits,
 		Properties:   props,
 	})
 	r.mu.Unlock()
@@ -4935,7 +4937,7 @@ type reportEmitPrint struct {
 	artifacts []artifact
 }
 
-func (r *reportEmitPrint) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, props map[string]string) error {
+func (r *reportEmitPrint) EmitFinding(ctx context.Context, check string, level Level, message, root, file string, s Span, replacements []string, edits []Edit, props map[string]string) error {
 	r.mu.Lock()
 	r.findings = append(r.findings, finding{
 		Check:        check,
@@ -4945,6 +4947,7 @@ func (r *reportEmitPrint) EmitFinding(ctx context.Context, check string, level L
 		File:         file,
 		Span:         s,
 		Replacements: replacements,
+		Edits:        edits,
 		Properties:   props,
 	})
 	r.mu.Unlock()
