@@ -135,7 +135,8 @@ func TestMainErr(t *testing.T) {
 			return []string{"check", "-C", root, "--only", "does-not-exist"},
 				"check does not exist: does-not-exist"
 		},
-		// Simple check that `shac fmt` filters out non-formatter checks.
+		// Simple check that `shac fmt` filters out non-formatter checks and
+		// still errors when `--only` explicitly selects none.
 		"fmt with no checks to run": func(t *testing.T) ([]string, string) {
 			root := t.TempDir()
 			writeFile(t, root, "shac.star", ""+
@@ -143,6 +144,24 @@ func TestMainErr(t *testing.T) {
 				"    pass\n"+
 				"shac.register_check(shac.check(non_formatter))\n")
 			return []string{"fmt", "-C", root, "--only", "non_formatter"},
+				"no checks to run"
+		},
+		"fmt with invalid --only check": func(t *testing.T) ([]string, string) {
+			root := t.TempDir()
+			writeFile(t, root, "shac.star", "def cb(ctx): pass\nshac.register_check(cb)\n")
+			return []string{"fmt", "-C", root, "--only", "does-not-exist"},
+				"check does not exist: does-not-exist"
+		},
+		"fmt with no registered checks": func(t *testing.T) ([]string, string) {
+			root := t.TempDir()
+			writeFile(t, root, "shac.star", "")
+			return []string{"fmt", "-C", root},
+				"did you forget to call shac.register_check?"
+		},
+		"check with all checks skipped": func(t *testing.T) ([]string, string) {
+			root := t.TempDir()
+			writeFile(t, root, "shac.star", "def cb(ctx): pass\nshac.register_check(cb)\n")
+			return []string{"check", "-C", root, "--skip", "cb"},
 				"no checks to run"
 		},
 		// `shac fix` runs formatters too, and fails if findings remain.
@@ -187,6 +206,107 @@ func TestMainErr(t *testing.T) {
 			}
 			if diff := cmp.Diff(wantErr, err.Error()); diff != "" {
 				t.Fatalf("Wrong error (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Not parallel and must not call t.Parallel(): it temporarily redirects
+// os.Stdin, os.Stdout, and os.Stderr.
+func TestMainFmt_NoFormatters(t *testing.T) {
+	star := "" +
+		"def non_formatter(ctx):\n" +
+		"    fail(\"must not run\")\n" +
+		"shac.register_check(shac.check(non_formatter))\n"
+
+	data := []struct {
+		name       string
+		extraArgs  []string
+		emit       bool
+		stdin      string
+		wantStdout string
+		wantStderr string
+	}{
+		{
+			name:       "default",
+			wantStderr: "no formatters to run\n",
+		},
+		{
+			name:      "quiet",
+			extraArgs: []string{"--quiet"},
+		},
+		{
+			name:       "emit echoes stdin",
+			emit:       true,
+			stdin:      "from stdin\n",
+			wantStdout: "from stdin\n",
+			wantStderr: "no formatters to run\n",
+		},
+		{
+			name:       "emit quiet suppresses stderr",
+			extraArgs:  []string{"--quiet"},
+			emit:       true,
+			stdin:      "from stdin\n",
+			wantStdout: "from stdin\n",
+		},
+	}
+
+	for _, d := range data {
+		t.Run(d.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "shac.star", star)
+			writeFile(t, root, "file.txt", "on disk\n")
+
+			ioDir := t.TempDir()
+			stdout, err := os.Create(filepath.Join(ioDir, "stdout"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stderr, err := os.Create(filepath.Join(ioDir, "stderr"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdinPath := filepath.Join(ioDir, "stdin")
+			if writeErr := os.WriteFile(stdinPath, []byte(d.stdin), 0o600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			stdin, err := os.Open(stdinPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			origStdin, origStdout, origStderr := os.Stdin, os.Stdout, os.Stderr
+			os.Stdin, os.Stdout, os.Stderr = stdin, stdout, stderr
+			t.Cleanup(func() {
+				os.Stdin, os.Stdout, os.Stderr = origStdin, origStdout, origStderr
+				stdin.Close()
+				stdout.Close()
+				stderr.Close()
+			})
+
+			args := append([]string{"shac", "fmt", "-C", root}, d.extraArgs...)
+			if d.emit {
+				args = append(args, "--emit", filepath.Join(root, "file.txt"))
+			}
+			runErr := Main(t.Context(), args)
+			os.Stdin, os.Stdout, os.Stderr = origStdin, origStdout, origStderr
+
+			if runErr != nil {
+				t.Fatalf("Main(%v) error = %v, want nil", args, runErr)
+			}
+			gotStdout, err := os.ReadFile(stdout.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(d.wantStdout, string(gotStdout)); diff != "" {
+				t.Errorf("Wrong stdout (-want +got):\n%s", diff)
+			}
+			gotStderr, err := os.ReadFile(stderr.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(d.wantStderr, string(gotStderr)); diff != "" {
+				t.Errorf("Wrong stderr (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -713,6 +713,172 @@ func TestFixWithWriter(t *testing.T) {
 }
 
 // Not parallel and must not call t.Parallel(): it temporarily redirects
+// os.Stderr to capture the info message, which would race with any test
+// running concurrently.
+func TestFix_NoFormatters(t *testing.T) {
+	nonFormatterStar := "" +
+		"def non_formatter(ctx):\n" +
+		"    fail(\"non-formatter must not run\")\n" +
+		"shac.register_check(shac.check(non_formatter))\n"
+
+	data := []struct {
+		name       string
+		star       string
+		filter     CheckFilter
+		quiet      bool
+		withWriter bool
+		stdin      []byte
+		wantOut    string
+		wantStderr string
+		wantErr    string
+	}{
+		{
+			name:       "prints info message",
+			star:       nonFormatterStar,
+			filter:     CheckFilter{FormatterFiltering: OnlyFormatters},
+			wantStderr: "no formatters to run\n",
+		},
+		{
+			name:   "quiet suppresses info message",
+			star:   nonFormatterStar,
+			filter: CheckFilter{FormatterFiltering: OnlyFormatters},
+			quiet:  true,
+		},
+		{
+			name:       "emit with stdin echoes stdin unchanged",
+			star:       nonFormatterStar,
+			filter:     CheckFilter{FormatterFiltering: OnlyFormatters},
+			withWriter: true,
+			stdin:      []byte("from stdin\n"),
+			wantOut:    "from stdin\n",
+			wantStderr: "no formatters to run\n",
+		},
+		{
+			name:       "emit with stdin and quiet suppresses stderr",
+			star:       nonFormatterStar,
+			filter:     CheckFilter{FormatterFiltering: OnlyFormatters},
+			quiet:      true,
+			withWriter: true,
+			stdin:      []byte("from stdin\n"),
+			wantOut:    "from stdin\n",
+		},
+		{
+			name:       "emit with empty stdin echoes empty",
+			star:       nonFormatterStar,
+			filter:     CheckFilter{FormatterFiltering: OnlyFormatters},
+			quiet:      true,
+			withWriter: true,
+			stdin:      []byte{},
+			wantOut:    "",
+		},
+		{
+			name:       "emit without stdin echoes file unchanged",
+			star:       nonFormatterStar,
+			filter:     CheckFilter{FormatterFiltering: OnlyFormatters},
+			quiet:      true,
+			withWriter: true,
+			wantOut:    "on disk\n",
+		},
+		{
+			name: "allowlist selecting only non-formatter still errors",
+			star: nonFormatterStar,
+			filter: CheckFilter{
+				FormatterFiltering: OnlyFormatters,
+				AllowList:          []string{"non_formatter"},
+			},
+			wantErr: "no checks to run",
+		},
+		{
+			name: "invalid allowlist still errors",
+			star: nonFormatterStar,
+			filter: CheckFilter{
+				FormatterFiltering: OnlyFormatters,
+				AllowList:          []string{"does-not-exist"},
+			},
+			wantErr: "check does not exist: does-not-exist",
+		},
+		{
+			name:    "zero registered checks still errors",
+			star:    "",
+			filter:  CheckFilter{FormatterFiltering: OnlyFormatters},
+			wantErr: "did you forget to call shac.register_check?",
+		},
+		{
+			name: "all checks denied with AllChecks still errors",
+			star: nonFormatterStar,
+			filter: CheckFilter{
+				FormatterFiltering: AllChecks,
+				DenyList:           []string{"non_formatter"},
+			},
+			wantErr: "no checks to run",
+		},
+	}
+
+	for _, d := range data {
+		t.Run(d.name, func(t *testing.T) {
+			root := resolvedTempDir(t)
+			filePath := filepath.Join(root, "file.txt")
+			writeFile(t, root, "file.txt", "on disk\n")
+			writeFile(t, root, "shac.star", d.star)
+
+			stderr, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			origStderr := os.Stderr
+			os.Stderr = stderr
+			t.Cleanup(func() {
+				os.Stderr = origStderr
+				stderr.Close()
+			})
+
+			o := Options{
+				Dir:    root,
+				Filter: d.filter,
+				Stdin:  d.stdin,
+				config: "../config/valid.textproto",
+			}
+			var out *strings.Builder
+			if d.withWriter {
+				o.Files = []string{filePath}
+				out = &strings.Builder{}
+				err = Fix(t.Context(), &o, d.quiet, out)
+			} else {
+				err = Fix(t.Context(), &o, d.quiet, nil)
+			}
+			os.Stderr = origStderr
+			if syncErr := stderr.Sync(); syncErr != nil {
+				t.Fatal(syncErr)
+			}
+
+			if d.wantErr != "" {
+				if err == nil {
+					t.Fatalf("Fix() error = nil, want %q", d.wantErr)
+				}
+				if diff := cmp.Diff(d.wantErr, err.Error()); diff != "" {
+					t.Errorf("Wrong error (-want +got):\n%s", diff)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Fix() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(d.wantStderr, readFile(t, stderr.Name())); diff != "" {
+				t.Errorf("Wrong stderr (-want +got):\n%s", diff)
+			}
+			if out != nil {
+				if diff := cmp.Diff(d.wantOut, out.String()); diff != "" {
+					t.Errorf("Wrong writer output (-want +got):\n%s", diff)
+				}
+			}
+			if got := readFile(t, filePath); got != "on disk\n" {
+				t.Errorf("File on disk was modified: %q", got)
+			}
+		})
+	}
+}
+
+// Not parallel and must not call t.Parallel(): it temporarily redirects
 // os.Stderr to capture the warning, which would race with any test running
 // concurrently.
 func TestFixWithWriter_Overlap(t *testing.T) {

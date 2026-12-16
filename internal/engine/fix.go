@@ -67,6 +67,11 @@ const maxFixPasses = 20
 // formatters are run and fixed first, like `shac fmt && shac check` would, so
 // that the other checks normally run only once, on formatted files. All the
 // checks are only re-run if the other checks' fixes change files.
+//
+// If o.Filter.FormatterFiltering is OnlyFormatters, o.Filter.AllowList is
+// empty, and filtering leaves no formatter checks to run, Fix prints an
+// informational message to stderr (unless quiet is true), writes the single
+// file's unchanged contents to w if set, and returns nil.
 func Fix(ctx context.Context, o *Options, quiet bool, w io.Writer) error {
 	if o.FixLevel != Nothing && !o.FixLevel.isValid() {
 		return fmt.Errorf("invalid fix level %q", o.FixLevel)
@@ -98,6 +103,12 @@ func Fix(ctx context.Context, o *Options, quiet bool, w io.Writer) error {
 	lo := loopOptions{quiet: quiet, warnDirs: !quiet, record: report != nil, w: w}
 	if report == nil || o.Filter.FormatterFiltering != AllChecks {
 		rec, _, err := fixLoop(ctx, o, lo)
+		if errors.Is(err, errNoChecksToRun) && o.Filter.FormatterFiltering == OnlyFormatters && len(o.Filter.AllowList) == 0 {
+			if !quiet {
+				fmt.Fprintln(os.Stderr, "no formatters to run")
+			}
+			err = emitUnchanged(o, w)
+		}
 		return replay(ctx, report, err, rec)
 	}
 
@@ -352,12 +363,7 @@ func fixOnce(ctx context.Context, o *Options, fc *findingCollector, w io.Writer)
 		// In this scenario, there are no fixes to perform, there is only one
 		// file being requested to format, and we are being requested to
 		// write the files contents out. Just emit the file right back out.
-		b, err := contentsToFix(o, o.Files[0])
-		if err != nil {
-			return res, err
-		}
-		_, err = w.Write(b)
-		return res, err
+		return res, emitUnchanged(o, w)
 	}
 
 	skippedChecks := map[string]struct{}{}
@@ -392,6 +398,20 @@ func fixOnce(ctx context.Context, o *Options, fc *findingCollector, w io.Writer)
 	res.skippedChecks = slices.Sorted(maps.Keys(skippedChecks))
 	slices.Sort(res.skippedFiles)
 	return res, nil
+}
+
+// emitUnchanged writes the single target file's unmodified contents to w when
+// emitting output without applying any fixes.
+func emitUnchanged(o *Options, w io.Writer) error {
+	if w == nil || len(o.Files) != 1 {
+		return nil
+	}
+	b, err := contentsToFix(o, o.Files[0])
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
 }
 
 // contentsToFix returns the contents that fixes for the file at path apply to.
