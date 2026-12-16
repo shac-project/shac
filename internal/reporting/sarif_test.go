@@ -248,3 +248,395 @@ func TestSarifReportMultibyteColumns(t *testing.T) {
 		})
 	}
 }
+
+func TestSarifReportMultiEdit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multiple edits with UTF-16 columns and insertion", func(t *testing.T) {
+		t.Parallel()
+		// Line 1: "hi " (3 bytes/UTF-16) + "🚨" (4 bytes, 2 UTF-16) + " there"
+		//   byte 8 == UTF-16 6 (right after 🚨); byte 9 == UTF-16 7 ("there").
+		// Line 2: "🚨" (4 bytes, 2 UTF-16) + "🔥" (4 bytes, 2 UTF-16) + " x"
+		//   byte 5 == UTF-16 3 (start of 🔥); byte 10 == UTF-16 6 ("x"); byte 11 == UTF-16 7.
+		const fileContent = "hi 🚨 there\n🚨🔥 x\nplain line\n"
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "foo.md"), []byte(fileContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Primary span matches one of the edit spans to verify distinct
+		// *sarif.Region pointers are never double-converted.
+		primarySpan := engine.Span{
+			Start: engine.Cursor{Line: 2, Col: 10},
+			End:   engine.Cursor{Line: 2, Col: 11},
+		}
+		edits := []engine.Edit{
+			{
+				// Zero-length insertion after emoji on line 1.
+				Span: engine.Span{
+					Start: engine.Cursor{Line: 1, Col: 8},
+					End:   engine.Cursor{Line: 1, Col: 8},
+				},
+				Replacement: "!",
+			},
+			{
+				// Multi-line edit across two emoji lines.
+				Span: engine.Span{
+					Start: engine.Cursor{Line: 1, Col: 9},
+					End:   engine.Cursor{Line: 2, Col: 5},
+				},
+				Replacement: "world\n",
+			},
+			{
+				// Same span as primarySpan.
+				Span:        primarySpan,
+				Replacement: "y",
+			},
+			{
+				// Whole-line edit (no columns).
+				Span:        engine.Span{Start: engine.Cursor{Line: 3}},
+				Replacement: "updated\n",
+			},
+		}
+
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		if err := sr.EmitFinding(t.Context(), "my-check", engine.Error, "multi-edit fix", root, "foo.md", primarySpan, nil, edits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		got := doc.Runs[0].Results[0]
+		wantLoc := &sarif.Region{StartLine: 2, EndLine: 2, StartColumn: 6, EndColumn: 7}
+		if d := cmp.Diff(wantLoc, got.Locations[0].PhysicalLocation.Region, protocmp.Transform()); d != "" {
+			t.Errorf("location region diff (-want +got):\n%s", d)
+		}
+		wantFixes := []*sarif.Fix{
+			{
+				ArtifactChanges: []*sarif.ArtifactChange{
+					{
+						ArtifactLocation: &sarif.ArtifactLocation{Uri: "foo.md"},
+						Replacements: []*sarif.Replacement{
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 6, EndColumn: 6},
+								InsertedContent: &sarif.ArtifactContent{Text: "!"},
+							},
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 2, StartColumn: 7, EndColumn: 3},
+								InsertedContent: &sarif.ArtifactContent{Text: "world\n"},
+							},
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 2, EndLine: 2, StartColumn: 6, EndColumn: 7},
+								InsertedContent: &sarif.ArtifactContent{Text: "y"},
+							},
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 3},
+								InsertedContent: &sarif.ArtifactContent{Text: "updated\n"},
+							},
+						},
+					},
+				},
+			},
+		}
+		if d := cmp.Diff(wantFixes, got.Fixes, protocmp.Transform()); d != "" {
+			t.Errorf("fixes diff (-want +got):\n%s", d)
+		}
+	})
+
+	t.Run("whole-file edit is split while keeping finding location", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.h"), []byte("a\nb\nc\nd\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		primarySpan := engine.Span{Start: engine.Cursor{Line: 1}}
+		edits := []engine.Edit{{Replacement: "a\nB\nc\nD\n"}}
+		if err := sr.EmitFinding(t.Context(), "guards", engine.Warning, "bad guard", root, "a.h", primarySpan, nil, edits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		got := doc.Runs[0].Results[0]
+		if d := cmp.Diff(&sarif.Region{StartLine: 1}, got.Locations[0].PhysicalLocation.Region, protocmp.Transform()); d != "" {
+			t.Errorf("location region diff (-want +got):\n%s", d)
+		}
+		wantFixes := []*sarif.Fix{
+			{
+				ArtifactChanges: []*sarif.ArtifactChange{
+					{
+						ArtifactLocation: &sarif.ArtifactLocation{Uri: "a.h"},
+						Replacements: []*sarif.Replacement{
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 2, EndLine: 2},
+								InsertedContent: &sarif.ArtifactContent{Text: "B\n"},
+							},
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 4, EndLine: 4},
+								InsertedContent: &sarif.ArtifactContent{Text: "D\n"},
+							},
+						},
+					},
+				},
+			},
+		}
+		if d := cmp.Diff(wantFixes, got.Fixes, protocmp.Transform()); d != "" {
+			t.Errorf("fixes diff (-want +got):\n%s", d)
+		}
+	})
+
+	t.Run("whole-file edit fallback when file missing", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		edits := []engine.Edit{{Replacement: "new\n"}}
+		if err := sr.EmitFinding(t.Context(), "guards", engine.Warning, "bad guard", root, "missing.h", engine.Span{}, nil, edits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		wantFixes := []*sarif.Fix{
+			{
+				ArtifactChanges: []*sarif.ArtifactChange{
+					{
+						ArtifactLocation: &sarif.ArtifactLocation{Uri: "missing.h"},
+						Replacements: []*sarif.Replacement{
+							{
+								DeletedRegion:   &sarif.Region{},
+								InsertedContent: &sarif.ArtifactContent{Text: "new\n"},
+							},
+						},
+					},
+				},
+			},
+		}
+		if d := cmp.Diff(wantFixes, doc.Runs[0].Results[0].Fixes, protocmp.Transform()); d != "" {
+			t.Errorf("fixes diff (-want +got):\n%s", d)
+		}
+	})
+
+	t.Run("no-op whole-file edit omits empty Fix", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "same.h"), []byte("a\nb\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		edits := []engine.Edit{{Replacement: "a\nb\n"}}
+		if err := sr.EmitFinding(t.Context(), "guards", engine.Warning, "unchanged", root, "same.h", engine.Span{Start: engine.Cursor{Line: 1}}, nil, edits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if got := doc.Runs[0].Results[0].Fixes; len(got) != 0 {
+			t.Errorf("expected no Fixes for no-op whole-file edit, got %+v", got)
+		}
+	})
+
+	t.Run("col=1 pure insertion expands to cover line unless EOF or shared line", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "foo.cc"), []byte("#include <string>\nvoid f(std::string s) {\n  use(s);\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		edits := []engine.Edit{
+			// Standalone col=1 insertion on line 1 -> expanded to full line 1.
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 1}, End: engine.Cursor{Line: 1, Col: 1}},
+				Replacement: "#include <utility>\n",
+			},
+			// Col=1 insertion on line 3 shared with another edit on line 3 -> kept as 3:1-3:1.
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 3, Col: 1}, End: engine.Cursor{Line: 3, Col: 1}},
+				Replacement: "  ",
+			},
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 3, Col: 7}, End: engine.Cursor{Line: 3, Col: 8}},
+				Replacement: "std::move(s)",
+			},
+			// EOF insertion after trailing newline (line 5) -> kept as 5:1-5:1.
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 5, Col: 1}, End: engine.Cursor{Line: 5, Col: 1}},
+				Replacement: "// end\n",
+			},
+		}
+		if err := sr.EmitFinding(t.Context(), "tidy", engine.Error, "move", root, "foo.cc", engine.Span{Start: engine.Cursor{Line: 3}}, nil, edits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		wantFixes := []*sarif.Fix{
+			{
+				ArtifactChanges: []*sarif.ArtifactChange{
+					{
+						ArtifactLocation: &sarif.ArtifactLocation{Uri: "foo.cc"},
+						Replacements: []*sarif.Replacement{
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1},
+								InsertedContent: &sarif.ArtifactContent{Text: "#include <utility>\n#include <string>\n"},
+							},
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 3, EndLine: 3, StartColumn: 1, EndColumn: 1},
+								InsertedContent: &sarif.ArtifactContent{Text: "  "},
+							},
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 3, EndLine: 3, StartColumn: 7, EndColumn: 8},
+								InsertedContent: &sarif.ArtifactContent{Text: "std::move(s)"},
+							},
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 5, EndLine: 5, StartColumn: 1, EndColumn: 1},
+								InsertedContent: &sarif.ArtifactContent{Text: "// end\n"},
+							},
+						},
+					},
+				},
+			},
+		}
+		if d := cmp.Diff(wantFixes, doc.Runs[0].Results[0].Fixes, protocmp.Transform()); d != "" {
+			t.Errorf("fixes diff (-want +got):\n%s", d)
+		}
+	})
+
+	t.Run("col=1 insertion not expanded when file missing or touched by multiline edit", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("one\ntwo"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		// Multiline edit ends on line 2, so col=1 insertion on line 2 must not expand.
+		mlEdits := []engine.Edit{
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 1}, End: engine.Cursor{Line: 2, Col: 1}},
+				Replacement: "ONE\n",
+			},
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 2, Col: 1}, End: engine.Cursor{Line: 2, Col: 1}},
+				Replacement: "pre:",
+			},
+		}
+		if err := sr.EmitFinding(t.Context(), "c1", engine.Warning, "m", root, "a.txt", engine.Span{}, nil, mlEdits, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Standalone col=1 insertion on last line without trailing newline expands cleanly.
+		noNLEdits := []engine.Edit{
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 2, Col: 1}, End: engine.Cursor{Line: 2, Col: 1}},
+				Replacement: "mid\n",
+			},
+		}
+		if err := sr.EmitFinding(t.Context(), "c2", engine.Warning, "m", root, "a.txt", engine.Span{}, nil, noNLEdits, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Missing file leaves col=1 insertion unexpanded.
+		missingEdits := []engine.Edit{
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 1}, End: engine.Cursor{Line: 1, Col: 1}},
+				Replacement: "hdr\n",
+			},
+		}
+		if err := sr.EmitFinding(t.Context(), "c3", engine.Warning, "m", root, "missing.txt", engine.Span{}, nil, missingEdits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		gotC1 := doc.Runs[0].Results[0].Fixes[0].ArtifactChanges[0].Replacements[1]
+		wantC1 := &sarif.Replacement{
+			DeletedRegion:   &sarif.Region{StartLine: 2, EndLine: 2, StartColumn: 1, EndColumn: 1},
+			InsertedContent: &sarif.ArtifactContent{Text: "pre:"},
+		}
+		if d := cmp.Diff(wantC1, gotC1, protocmp.Transform()); d != "" {
+			t.Errorf("c1 diff (-want +got):\n%s", d)
+		}
+		gotC2 := doc.Runs[1].Results[0].Fixes[0].ArtifactChanges[0].Replacements[0]
+		wantC2 := &sarif.Replacement{
+			DeletedRegion:   &sarif.Region{StartLine: 2, EndLine: 2},
+			InsertedContent: &sarif.ArtifactContent{Text: "mid\ntwo"},
+		}
+		if d := cmp.Diff(wantC2, gotC2, protocmp.Transform()); d != "" {
+			t.Errorf("c2 diff (-want +got):\n%s", d)
+		}
+		gotC3 := doc.Runs[2].Results[0].Fixes[0].ArtifactChanges[0].Replacements[0]
+		wantC3 := &sarif.Replacement{
+			DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 1, EndColumn: 1},
+			InsertedContent: &sarif.ArtifactContent{Text: "hdr\n"},
+		}
+		if d := cmp.Diff(wantC3, gotC3, protocmp.Transform()); d != "" {
+			t.Errorf("c3 diff (-want +got):\n%s", d)
+		}
+	})
+
+	t.Run("col=1 insertion not expanded when target line has invalid UTF-8", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "binary.txt"), []byte("\xff\xfe\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		edits := []engine.Edit{
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 1}, End: engine.Cursor{Line: 1, Col: 1}},
+				Replacement: "hdr\n",
+			},
+		}
+		if err := sr.EmitFinding(t.Context(), "c", engine.Warning, "m", root, "binary.txt", engine.Span{}, nil, edits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatalf("Close() failed on invalid UTF-8 target line: %v", err)
+		}
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		got := doc.Runs[0].Results[0].Fixes[0].ArtifactChanges[0].Replacements[0]
+		want := &sarif.Replacement{
+			DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 1, EndColumn: 1},
+			InsertedContent: &sarif.ArtifactContent{Text: "hdr\n"},
+		}
+		if d := cmp.Diff(want, got, protocmp.Transform()); d != "" {
+			t.Errorf("replacement diff (-want +got):\n%s", d)
+		}
+	})
+}

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -212,6 +213,8 @@ func (b *basic) Print(ctx context.Context, check, file string, line int, message
 	}
 }
 
+var githubDataReplacer = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
+
 // github is the Report implementation when running inside a GitHub Actions
 // Workflow.
 //
@@ -247,7 +250,12 @@ func (g *github) EmitFinding(ctx context.Context, check string, level engine.Lev
 			}
 		}
 	}
-	fmt.Fprintf(&builder, "%stitle=%s::%s", titlePrefix, check, message)
+	msg := message
+	if len(edits) > 0 {
+		msg += formatEditsSummary(edits)
+	}
+	msg = githubDataReplacer.Replace(msg)
+	fmt.Fprintf(&builder, "%stitle=%s::%s", titlePrefix, check, msg)
 	builder.WriteString("\n")
 	_, err := fmt.Fprint(g.out, builder.String())
 	return err
@@ -301,6 +309,115 @@ func (i *interactive) Close() error {
 	return nil
 }
 
+func formatSpan(s engine.Span) string {
+	if s.Start.Line <= 0 {
+		return "whole file"
+	}
+	if s.Start.Col <= 0 {
+		if s.End.Line > s.Start.Line {
+			return fmt.Sprintf("lines %d-%d", s.Start.Line, s.End.Line)
+		}
+		return fmt.Sprintf("line %d", s.Start.Line)
+	}
+	endLine := s.End.Line
+	if endLine <= 0 {
+		endLine = s.Start.Line
+	}
+	if s.End.Col <= 0 {
+		return fmt.Sprintf("%d:%d-%d:eol", s.Start.Line, s.Start.Col, endLine)
+	}
+	return fmt.Sprintf("%d:%d-%d:%d", s.Start.Line, s.Start.Col, endLine, s.End.Col)
+}
+
+func formatEditsSummary(edits []engine.Edit) string {
+	if len(edits) == 0 {
+		return ""
+	}
+	const maxShown = 5
+	n := min(len(edits), maxShown)
+	locs := make([]string, n)
+	for idx := range n {
+		locs[idx] = formatSpan(edits[idx].Span)
+	}
+	if len(edits) > maxShown {
+		locs = append(locs, fmt.Sprintf("+%d more", len(edits)-maxShown))
+	}
+	noun := "edits"
+	if len(edits) == 1 {
+		noun = "edit"
+	}
+	return fmt.Sprintf(" (%d %s: %s)", len(edits), noun, strings.Join(locs, ", "))
+}
+
+func formatEditPreview(text string) string {
+	const maxRunes = 80
+	count := 0
+	for i := range text {
+		if count == maxRunes {
+			return fmt.Sprintf("%q...", text[:i])
+		}
+		count++
+	}
+	return fmt.Sprintf("%q", text)
+}
+
+func extractSpanText(lines [][]byte, s engine.Span) (string, bool) {
+	contentLines := lines
+	if len(contentLines) > 0 && len(contentLines[len(contentLines)-1]) == 0 {
+		contentLines = contentLines[:len(contentLines)-1]
+	}
+	if s.Start.Line <= 0 || s.Start.Line > len(contentLines) {
+		return "", false
+	}
+	endLine := s.End.Line
+	if endLine <= 0 {
+		endLine = s.Start.Line
+	}
+	if endLine < s.Start.Line || endLine > len(contentLines) {
+		return "", false
+	}
+	// Preserve the trailing newline on line-level and to-EOL spans when the
+	// file had one after endLine, matching shac fix and SARIF.
+	trailingNL := ""
+	if (s.Start.Col <= 0 || s.End.Col <= 0) && endLine < len(lines) {
+		trailingNL = "\n"
+	}
+	if s.Start.Col <= 0 {
+		return string(bytes.Join(contentLines[s.Start.Line-1:endLine], []byte("\n"))) + trailingNL, true
+	}
+	first := contentLines[s.Start.Line-1]
+	if s.Start.Col-1 > len(first) {
+		return "", false
+	}
+	if s.Start.Line == endLine {
+		if s.End.Col <= 0 {
+			return string(first[s.Start.Col-1:]) + trailingNL, true
+		}
+		if s.End.Col < s.Start.Col || s.End.Col-1 > len(first) {
+			return "", false
+		}
+		return string(first[s.Start.Col-1 : s.End.Col-1]), true
+	}
+	last := contentLines[endLine-1]
+	if s.End.Col > 0 && s.End.Col-1 > len(last) {
+		return "", false
+	}
+	var sb strings.Builder
+	sb.Write(first[s.Start.Col-1:])
+	for l := s.Start.Line; l < endLine-1; l++ {
+		sb.WriteByte('\n')
+		sb.Write(contentLines[l])
+	}
+	sb.WriteByte('\n')
+	if s.End.Col <= 0 {
+		sb.Write(last)
+		sb.WriteString(trailingNL)
+	} else {
+		sb.Write(last[:s.End.Col-1])
+	}
+	return sb.String(), true
+}
+
 func overviewString(withColor bool, color ansiCode, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, props map[string]string) string {
 	var builder strings.Builder
 	if withColor {
@@ -338,25 +455,77 @@ func (i *interactive) EmitFinding(ctx context.Context, check string, level engin
 	if err != nil {
 		return err
 	}
-	// If there is no file or start line we can fast exit
-	if file == "" || s.Start.Line <= 0 {
+	showEdits := len(edits) > 0 && !(len(edits) == 1 && edits[0].Span.Start.Line <= 0)
+	// If there is no file or start line (and no edits to preview), fast exit.
+	if (file == "" || s.Start.Line <= 0) && !showEdits {
 		return nil
 	}
 	// Emit the line and a bit of context in interactive mode.
-	b, err := os.ReadFile(filepath.Join(root, file))
-	if err != nil {
+	var lines [][]byte
+	if file != "" {
+		b, readErr := os.ReadFile(filepath.Join(root, file))
+		if readErr != nil {
+			if len(edits) == 0 || !errors.Is(readErr, fs.ErrNotExist) {
+				return readErr
+			}
+		} else {
+			lines = bytes.Split(b, []byte("\n"))
+		}
+	}
+	if lines != nil && s.Start.Line > 0 {
+		if err = i.printHighlightedLines(lines, s, c); err != nil {
+			return err
+		}
+	}
+	if showEdits {
+		return i.printEdits(lines, edits)
+	}
+	return nil
+}
+
+func (i *interactive) printEdits(lines [][]byte, edits []engine.Edit) error {
+	if len(edits) == 1 && edits[0].Span.Start.Line <= 0 {
+		return nil
+	}
+	const maxShown = 5
+	shown := edits
+	if len(shown) > maxShown {
+		shown = shown[:maxShown]
+	}
+	for _, ed := range shown {
+		loc := formatSpan(ed.Span)
+		isInsertion := ed.Span.Start.Line > 0 &&
+			ed.Span.Start.Col > 0 &&
+			ed.Span.End.Col == ed.Span.Start.Col &&
+			(ed.Span.End.Line == 0 || ed.Span.End.Line == ed.Span.Start.Line)
+		var err error
+		if ed.Span.Start.Line <= 0 {
+			_, err = fmt.Fprintf(i.out, "  edit (%s)\n", loc)
+		} else if isInsertion {
+			_, err = fmt.Fprintf(i.out, "  edit (%s): insert %s\n", loc, formatEditPreview(ed.Replacement))
+		} else if old, ok := extractSpanText(lines, ed.Span); ok {
+			if ed.Replacement == "" {
+				_, err = fmt.Fprintf(i.out, "  edit (%s): delete %s\n", loc, formatEditPreview(old))
+			} else {
+				_, err = fmt.Fprintf(i.out, "  edit (%s): %s -> %s\n", loc, formatEditPreview(old), formatEditPreview(ed.Replacement))
+			}
+		} else {
+			_, err = fmt.Fprintf(i.out, "  edit (%s): %s\n", loc, formatEditPreview(ed.Replacement))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if len(edits) > maxShown {
+		_, err := fmt.Fprintf(i.out, "  ... (+%d more)\n", len(edits)-maxShown)
 		return err
 	}
-	lines := bytes.Split(b, []byte("\n"))
-	return i.printHighlightedLines(lines, s, c)
+	return nil
 }
 
 func (i *interactive) printHighlightedLines(lines [][]byte, s engine.Span, c ansiCode) error {
-	end := s.End.Line
-	if end == 0 {
-		end = s.Start.Line
-	}
-	if s.Start.Line >= len(lines) {
+	end := max(s.End.Line, s.Start.Line)
+	if s.Start.Line <= 0 || s.Start.Line >= len(lines) {
 		// Consider raising an alert so the check can be fixed.
 		return nil
 	}
@@ -368,14 +537,14 @@ func (i *interactive) printHighlightedLines(lines [][]byte, s engine.Span, c ans
 		if l == s.Start.Line-1 {
 			// First highlighted line.
 			if s.Start.Col > 0 {
+				// Clamp start/end columns to avoid slice panics on misaligned spans.
+				sc := min(s.Start.Col, len(lines[l])+1)
 				if s.End.Line == s.Start.Line && s.End.Col > 0 {
-					// Silently ignore when the ending offset is misaligned. It's easy to get wrong.
-					// Consider raising an alert so the check can be fixed.
-					ec := min(s.End.Col, len(lines[l])+1)
+					ec := max(min(s.End.Col, len(lines[l])+1), sc)
 					// Intra-line highlight.
-					fmt.Fprintf(i.out, "  %s%s%s%s%s\n", lines[l][:s.Start.Col-1], c, lines[l][s.Start.Col-1:ec-1], reset, lines[l][ec-1:])
+					fmt.Fprintf(i.out, "  %s%s%s%s%s\n", lines[l][:sc-1], c, lines[l][sc-1:ec-1], reset, lines[l][ec-1:])
 				} else {
-					fmt.Fprintf(i.out, "  %s%s%s%s\n", lines[l][:s.Start.Col-1], c, lines[l][s.Start.Col-1:], reset)
+					fmt.Fprintf(i.out, "  %s%s%s%s\n", lines[l][:sc-1], c, lines[l][sc-1:], reset)
 				}
 			} else {
 				fmt.Fprintf(i.out, "  %s%s%s\n", c, lines[l], reset)

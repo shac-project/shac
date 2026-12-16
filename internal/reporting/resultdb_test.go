@@ -466,3 +466,24 @@ func TestMaybeTruncateMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestLUCI_Edits(t *testing.T) {
+	t.Parallel()
+	l := &luci{liveChecks: map[string]*sinkpb.TestResult{}}
+	edits := []engine.Edit{
+		{Span: engine.Span{Start: engine.Cursor{Line: 1, Col: 1}, End: engine.Cursor{Line: 1, Col: 1}}, Replacement: "#include <utility>\n"},
+		{Span: engine.Span{Start: engine.Cursor{Line: 10, Col: 5}, End: engine.Cursor{Line: 10, Col: 6}}, Replacement: "std::move(x)"},
+	}
+	if err := l.EmitFinding(t.Context(), "tidy", engine.Error, "use <utility>", "", "foo.cc", engine.Span{Start: engine.Cursor{Line: 10}}, nil, edits, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.EmitFinding(t.Context(), "tidy", engine.Warning, "whole", "", "bar.cc", engine.Span{}, nil, []engine.Edit{{Replacement: "x"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := l.getTestResult("tidy").SummaryHtml
+	want := "[tidy/error] foo.cc(10): use &lt;utility&gt;<br>" +
+		"[tidy/warning] bar.cc: whole<br>"
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("mismatch (-want +got):\n%s", diff)
+	}
+}

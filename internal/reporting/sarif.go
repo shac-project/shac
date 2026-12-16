@@ -62,6 +62,10 @@ var levelMap = map[engine.Level]string{
 
 func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engine.Level, message, root, file string, s engine.Span, replacements []string, edits []engine.Edit, props map[string]string) error {
 	region := spanToRegion(s)
+	var regionsToConvert []*sarif.Region
+	if hasColumns(region) {
+		regionsToConvert = append(regionsToConvert, region)
+	}
 
 	var fixes []*sarif.Fix
 	for _, repl := range replacements {
@@ -84,6 +88,63 @@ func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engi
 				},
 			},
 		})
+	}
+	if len(edits) > 0 {
+		var fileLines []string
+		fileLinesLoaded := false
+		sarifRepls := make([]*sarif.Replacement, 0, len(edits))
+		for idx, ed := range edits {
+			editRegion := spanToRegion(ed.Span)
+			insertedText := ed.Replacement
+			// Avoid 0-length column-1 insertions, which PolyGerrit can render
+			// and apply as replacing the existing line (matching
+			// replacementsForDiff). Expand to cover the line only when the line
+			// exists (not EOF after a trailing newline), is valid UTF-8 (so
+			// protojson.Marshal succeeds in Close), and no other edit in this
+			// fix touches that line.
+			if root != "" && file != "" && isCol1Insertion(ed.Span) && !otherEditTouchesLine(edits, idx, ed.Span.Start.Line) {
+				if !fileLinesLoaded {
+					fileLinesLoaded = true
+					if b, readErr := os.ReadFile(filepath.Join(root, file)); readErr == nil {
+						fileLines = strings.SplitAfter(string(b), "\n")
+					}
+				}
+				lineIdx := ed.Span.Start.Line - 1
+				if lineIdx < len(fileLines) && fileLines[lineIdx] != "" && utf8.ValidString(fileLines[lineIdx]) {
+					editRegion = &sarif.Region{
+						StartLine: int32(ed.Span.Start.Line), // #nosec G115
+						EndLine:   int32(ed.Span.Start.Line), // #nosec G115
+					}
+					insertedText = ed.Replacement + fileLines[lineIdx]
+				}
+			}
+			sarifRepl := &sarif.Replacement{
+				DeletedRegion:   editRegion,
+				InsertedContent: &sarif.ArtifactContent{Text: insertedText},
+			}
+			split, err := sr.splitReplacement(sarifRepl, root, file)
+			if err != nil {
+				log.Printf("failed to split full-file replacement for %q: %s", file, err)
+				split = []*sarif.Replacement{sarifRepl}
+			}
+			// Only non-whole-file edits retain editRegion directly and may carry
+			// byte-offset columns needing UTF-16 conversion in Close(). Each edit
+			// has its own distinct *sarif.Region pointer so it is converted once.
+			if ed.Span.Start.Line > 0 && hasColumns(editRegion) {
+				regionsToConvert = append(regionsToConvert, editRegion)
+			}
+			sarifRepls = append(sarifRepls, split...)
+		}
+		if len(sarifRepls) > 0 {
+			fixes = append(fixes, &sarif.Fix{
+				ArtifactChanges: []*sarif.ArtifactChange{
+					{
+						ArtifactLocation: &sarif.ArtifactLocation{Uri: file},
+						Replacements:     sarifRepls,
+					},
+				},
+			})
+		}
 	}
 
 	propsProto, err := propsToStructProto(props)
@@ -118,14 +179,14 @@ func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engi
 		sr.resultsByCheck = make(map[string][]*sarif.Result)
 	}
 	sr.resultsByCheck[check] = append(sr.resultsByCheck[check], result)
-	if root != "" && file != "" && hasColumns(region) {
+	if root != "" && file != "" && len(regionsToConvert) > 0 {
 		if sr.regionsWithColumnsByFile == nil {
 			sr.regionsWithColumnsByFile = make(map[string][]*sarif.Region)
 		}
 		path := filepath.Join(root, file)
-		// Fixes share the location's region, so converting it once covers
-		// both.
-		sr.regionsWithColumnsByFile[path] = append(sr.regionsWithColumnsByFile[path], region)
+		// Replacement fixes share the location's region, so converting it once
+		// covers both; multi-edit fixes register their own distinct regions.
+		sr.regionsWithColumnsByFile[path] = append(sr.regionsWithColumnsByFile[path], regionsToConvert...)
 	}
 	sr.mu.Unlock()
 
@@ -190,6 +251,29 @@ func propsToStructProto(props map[string]string) (*structpb.Struct, error) {
 		p[k] = v
 	}
 	return structpb.NewStruct(p)
+}
+
+func isCol1Insertion(s engine.Span) bool {
+	return s.Start.Line > 0 &&
+		s.Start.Col == 1 &&
+		s.End.Col == 1 &&
+		(s.End.Line == 0 || s.End.Line == s.Start.Line)
+}
+
+func otherEditTouchesLine(edits []engine.Edit, idx, line int) bool {
+	for j, other := range edits {
+		if j == idx {
+			continue
+		}
+		if other.Span.Start.Line == 0 {
+			return true
+		}
+		endLine := max(other.Span.End.Line, other.Span.Start.Line)
+		if line >= other.Span.Start.Line && line <= endLine {
+			return true
+		}
+	}
+	return false
 }
 
 // spanToRegion converts an engine.Span into a sarif.Region. The region's
