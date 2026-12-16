@@ -1061,12 +1061,10 @@ func (r *testReport) EmitFinding(ctx context.Context, check string, level Level,
 		props,
 		"",
 	))
-	if file != "" && len(replacements) == 1 {
-		r.findingsByFile[file] = append(r.findingsByFile[file], findingToFix{
-			check:       check,
-			span:        s,
-			replacement: replacements[0],
-		})
+	if file != "" {
+		if f, ok := newFindingToFix(check, s, replacements, edits); ok {
+			r.findingsByFile[file] = append(r.findingsByFile[file], f)
+		}
 	}
 	return nil
 }

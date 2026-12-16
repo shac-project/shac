@@ -1667,3 +1667,126 @@ func TestRunTests_LazyRemotePackage(t *testing.T) {
 		t.Fatalf("unexpected test results: %+v", rep.results)
 	}
 }
+
+func TestRunTests_MultiEditFixes(t *testing.T) {
+	t.Parallel()
+	root := resolvedTempDir(t)
+	writeFile(t, root, "multi_edit_fix_test.star", `
+def _multi_edit_check(ctx):
+    text = str(ctx.io.read_file("a.py"))
+    if not text.startswith("import foo"):
+        ctx.emit.finding(
+            level = "error",
+            message = "add import and replace call",
+            filepath = "a.py",
+            line = 2,
+            edits = [
+                shac.edit("import foo\n", line = 1, col = 1, end_col = 1),
+                # Line 2: "x = '🚨' + bar() + baz()\n"
+                # "x = '" (5) + "🚨" (4) + "' + " (4) = 13 -> "bar" at cols 14..17, "baz" at cols 22..25.
+                shac.edit("foo.bar", line = 2, col = 14, end_col = 17),
+                shac.edit("foo.baz", line = 2, col = 22, end_col = 25),
+                shac.edit("# eof\n", line = 3, col = 1, end_col = 1),
+            ],
+        )
+
+def test_multi_edit_applied_with_utf8_and_eof():
+    src = "a = 1\nx = '🚨' + bar() + baz()\n"
+    res = testing.run(_multi_edit_check, files = {"a.py": src})
+    asserts.eq(
+        res.files["a.py"],
+        "import foo\na = 1\nx = '🚨' + foo.bar() + foo.baz()\n# eof\n",
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(len(res.findings[0].edits), 4)
+
+def _register_conflicting():
+    def f1(ctx):
+        lines = str(ctx.io.read_file("f.txt")).splitlines()
+        if lines[0] == "line1":
+            ctx.emit.finding(
+                level = "error",
+                message = "f1",
+                filepath = "f.txt",
+                edits = [
+                    shac.edit("TOP\n", line = 1),
+                    shac.edit("A_", line = 5, col = 1, end_col = 3),
+                ],
+            )
+    def f2(ctx):
+        lines = str(ctx.io.read_file("f.txt")).splitlines()
+        if lines[2].startswith("li"):
+            ctx.emit.finding(
+                level = "error",
+                message = "f2",
+                filepath = "f.txt",
+                edits = [
+                    shac.edit("B_", line = 3, col = 1, end_col = 3),
+                    shac.edit("END", line = 5, col = 3, end_col = 6),
+                ],
+            )
+    def f3(ctx):
+        lines = str(ctx.io.read_file("f.txt")).splitlines()
+        if lines[2].endswith("ne3"):
+            ctx.emit.finding(
+                level = "error",
+                message = "f3",
+                filepath = "f.txt",
+                edits = [shac.edit("MID", line = 3, col = 3, end_col = 6)],
+            )
+    shac.register_check(f1)
+    shac.register_check(f2)
+    shac.register_check(f3)
+
+def test_multi_edit_conflict_convergence():
+    src = "line1\nline2\nline3\nline4\nline5\n"
+    res = testing.run(_register_conflicting, files = {"f.txt": src})
+    asserts.eq(res.files["f.txt"], "TOP\nline2\nB_MID\nline4\nA_END\n")
+    # Pass-1 findings are preserved (all three emitted).
+    asserts.eq(sorted([f.message for f in res.findings]), ["f1", "f2", "f3"])
+
+def _fmt_edits(ctx):
+    if str(ctx.io.read_file("x.txt")) == "1,2\n":
+        ctx.emit.finding(
+            level = "error",
+            filepath = "x.txt",
+            edits = [
+                shac.edit("one", line = 1, col = 1, end_col = 2),
+                shac.edit("two", line = 1, col = 3, end_col = 4),
+            ],
+        )
+
+def test_formatter_multi_edit():
+    res = testing.run(shac.check(_fmt_edits, formatter = True), files = {"x.txt": "1,2\n"})
+    asserts.eq(res.files["x.txt"], "one,two\n")
+    asserts.eq(
+        res.findings,
+        (
+            testing.finding(
+                level = "error",
+                message = "File not formatted. Run `+"`shac fmt`"+` to fix.",
+                filepath = "x.txt",
+                edits = (
+                    shac.edit("one", line = 1, col = 1, end_col = 2),
+                    shac.edit("two", line = 1, col = 3, end_col = 4),
+                ),
+            ),
+        ),
+    )
+`)
+	rep := &capturingTestReporter{}
+	if err := RunTests(t.Context(), &Options{
+		Dir:          root,
+		TestReporter: rep,
+	}); err != nil {
+		for _, r := range rep.results {
+			if r.err != "" {
+				t.Errorf("%s failed: %s", r.name, r.err)
+			}
+		}
+		t.Fatalf("RunTests failed: %v", err)
+	}
+	if len(rep.results) != 3 {
+		t.Fatalf("got %d results, want 3", len(rep.results))
+	}
+}

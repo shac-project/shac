@@ -1594,12 +1594,14 @@ A result struct with fields:
   findings: Tuple of finding structs emitted during the run.
   artifacts: Dict mapping artifact filepaths to string contents.
   files: Dict mapping non-deleted virtual file paths to their contents
-    after applying single-replacement findings the way `shac fix`
-    does: overlapping findings (including multiple findings on the
-    same line) are applied by re-running the checks that emitted them
-    against the partially-fixed files until all are applied. Re-runs
-    don't affect findings or artifacts, and their print() output is
-    discarded. testing.run() fails if the fixes don't converge.
+    after applying fixable findings (single-replacement or `edits`) the
+    way `shac fix` does: overlapping findings (including multiple findings
+    on the same line) are applied by re-running the checks that emitted
+    them against the partially-fixed files until all are applied, with
+    multi-edit findings applied atomically (all-or-nothing) and checked
+    for conflicts per edit. Re-runs don't affect findings or artifacts,
+    and their print() output is discarded. testing.run() fails if the
+    fixes don't converge.
 
 ## testing.write_file
 

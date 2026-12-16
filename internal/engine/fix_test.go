@@ -146,7 +146,7 @@ func TestFix(t *testing.T) {
 				slices.Clone(originalLines),
 				slices.Repeat([]string{"PASS"}, maxFixPasses)...,
 			),
-			wantErr: "1 finding still not fixed after 5 passes due to overlap with other fixes",
+			wantErr: fmt.Sprintf("1 finding still not fixed after %d passes due to overlap with other fixes", maxFixPasses),
 		},
 		{
 			// A check whose whole-file replacement is a no-op and leaves one
@@ -860,6 +860,13 @@ func TestFix_StdinWithoutWriter(t *testing.T) {
 	}
 }
 
+func singleEditFix(check string, span Span, replacement string) findingToFix {
+	return findingToFix{
+		check: check,
+		edits: []Edit{{Span: span, Replacement: replacement}},
+	}
+}
+
 func TestApplyReplacements_TieBreaking(t *testing.T) {
 	t.Parallel()
 	content := "one\ntwo\n"
@@ -871,57 +878,57 @@ func TestApplyReplacements_TieBreaking(t *testing.T) {
 	}{
 		{
 			name:        "by start col",
-			a:           findingToFix{check: "z", span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 4}}, replacement: "ONE"},
-			b:           findingToFix{check: "a", span: Span{Start: Cursor{Line: 1, Col: 2}, End: Cursor{Line: 1, Col: 4}}, replacement: "NE"},
+			a:           singleEditFix("z", Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 4}}, "ONE"),
+			b:           singleEditFix("a", Span{Start: Cursor{Line: 1, Col: 2}, End: Cursor{Line: 1, Col: 4}}, "NE"),
 			wantContent: "ONE\ntwo\n",
 			wantSkipped: []string{"a"},
 		},
 		{
 			name:        "by end line",
-			a:           findingToFix{check: "z", span: Span{Start: Cursor{Line: 1}, End: Cursor{Line: 1}}, replacement: "ONE\n"},
-			b:           findingToFix{check: "a", span: Span{Start: Cursor{Line: 1}, End: Cursor{Line: 2}}, replacement: "BOTH\n"},
+			a:           singleEditFix("z", Span{Start: Cursor{Line: 1}, End: Cursor{Line: 1}}, "ONE\n"),
+			b:           singleEditFix("a", Span{Start: Cursor{Line: 1}, End: Cursor{Line: 2}}, "BOTH\n"),
 			wantContent: "ONE\ntwo\n",
 			wantSkipped: []string{"a"},
 		},
 		{
 			name:        "whole-file finding beats single line",
-			a:           findingToFix{check: "z", span: Span{}, replacement: "WHOLE\n"},
-			b:           findingToFix{check: "a", span: Span{Start: Cursor{Line: 1}}, replacement: "ONE\n"},
+			a:           singleEditFix("z", Span{}, "WHOLE\n"),
+			b:           singleEditFix("a", Span{Start: Cursor{Line: 1}}, "ONE\n"),
 			wantContent: "WHOLE\n",
 			wantSkipped: []string{"a"},
 		},
 		{
 			name:        "by end col against implicit end of line",
-			a:           findingToFix{check: "z", span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 2}}, replacement: "O"},
-			b:           findingToFix{check: "a", span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1}}, replacement: "ONE\n"},
+			a:           singleEditFix("z", Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 2}}, "O"),
+			b:           singleEditFix("a", Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1}}, "ONE\n"),
 			wantContent: "One\ntwo\n",
 			wantSkipped: []string{"a"},
 		},
 		{
 			name:        "by check name",
-			a:           findingToFix{check: "alpha", span: Span{Start: Cursor{Line: 1}}, replacement: "ALPHA\n"},
-			b:           findingToFix{check: "beta", span: Span{Start: Cursor{Line: 1}}, replacement: "BETA\n"},
+			a:           singleEditFix("alpha", Span{Start: Cursor{Line: 1}}, "ALPHA\n"),
+			b:           singleEditFix("beta", Span{Start: Cursor{Line: 1}}, "BETA\n"),
 			wantContent: "ALPHA\ntwo\n",
 			wantSkipped: []string{"beta"},
 		},
 		{
 			name:        "by check name with implicit vs explicit end line",
-			a:           findingToFix{check: "alpha", span: Span{Start: Cursor{Line: 1}, End: Cursor{Line: 1}}, replacement: "ALPHA\n"},
-			b:           findingToFix{check: "beta", span: Span{Start: Cursor{Line: 1}}, replacement: "BETA\n"},
+			a:           singleEditFix("alpha", Span{Start: Cursor{Line: 1}, End: Cursor{Line: 1}}, "ALPHA\n"),
+			b:           singleEditFix("beta", Span{Start: Cursor{Line: 1}}, "BETA\n"),
 			wantContent: "ALPHA\ntwo\n",
 			wantSkipped: []string{"beta"},
 		},
 		{
 			name:        "by check name with implicit vs explicit end col",
-			a:           findingToFix{check: "alpha", span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 5}}, replacement: "ALPHA\n"},
-			b:           findingToFix{check: "beta", span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1}}, replacement: "BETA\n"},
+			a:           singleEditFix("alpha", Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 5}}, "ALPHA\n"),
+			b:           singleEditFix("beta", Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1}}, "BETA\n"),
 			wantContent: "ALPHA\ntwo\n",
 			wantSkipped: []string{"beta"},
 		},
 		{
 			name:        "by replacement",
-			a:           findingToFix{check: "same", span: Span{Start: Cursor{Line: 1}}, replacement: "FIRST\n"},
-			b:           findingToFix{check: "same", span: Span{Start: Cursor{Line: 1}}, replacement: "SECOND\n"},
+			a:           singleEditFix("same", Span{Start: Cursor{Line: 1}}, "FIRST\n"),
+			b:           singleEditFix("same", Span{Start: Cursor{Line: 1}}, "SECOND\n"),
 			wantContent: "FIRST\ntwo\n",
 			wantSkipped: []string{"same"},
 		},
@@ -979,7 +986,7 @@ func TestApplyReplacements_Bounds(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			got, _, err := applyReplacements(content, []findingToFix{
-				{check: "alice", span: test.span, replacement: "x"},
+				singleEditFix("alice", test.span, "x"),
 			})
 			if test.wantErr != "" {
 				if err == nil || err.Error() != test.wantErr {
@@ -1037,4 +1044,501 @@ func TestFindingCollector_Logging(t *testing.T) {
 	if diff := cmp.Diff(want, buf.String()); diff != "" {
 		t.Errorf("findingCollector output mismatch (-want +got):\n%s", diff)
 	}
+}
+
+func TestApplyReplacements_MultiEdit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("distant edits allow independent finding in between", func(t *testing.T) {
+		t.Parallel()
+		content := "line1\nline2\nline3\nline4\nline5\n"
+		findings := []findingToFix{
+			{
+				check: "outer",
+				// Deliberately unsorted to verify canonical ordering.
+				edits: []Edit{
+					{Span: Span{Start: Cursor{Line: 5, Col: 1}, End: Cursor{Line: 5, Col: 6}}, Replacement: "FIVE"},
+					{Span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 1}}, Replacement: "header\n"},
+				},
+			},
+			singleEditFix("middle", Span{Start: Cursor{Line: 3}}, "THREE\n"),
+		}
+		got, res, err := applyReplacements(content, findings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "header\nline1\nline2\nTHREE\nline4\nFIVE\n"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+		if res.numFixed != 2 || res.numSkipped != 0 {
+			t.Errorf("got numFixed=%d numSkipped=%d, want 2, 0", res.numFixed, res.numSkipped)
+		}
+	})
+
+	t.Run("same-line adjacent, insertions, and multiline replacements", func(t *testing.T) {
+		t.Parallel()
+		content := "abcdef\n"
+		findings := []findingToFix{
+			{
+				check: "same_line",
+				edits: []Edit{
+					{Span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 1}}, Replacement: "["},
+					{Span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 4}}, Replacement: "X\nY"},
+					{Span: Span{Start: Cursor{Line: 1, Col: 4}, End: Cursor{Line: 1, Col: 4}}, Replacement: "|"},
+					{Span: Span{Start: Cursor{Line: 1, Col: 4}, End: Cursor{Line: 1, Col: 7}}, Replacement: "P\nQ"},
+					{Span: Span{Start: Cursor{Line: 1, Col: 7}, End: Cursor{Line: 1, Col: 7}}, Replacement: "]"},
+				},
+			},
+		}
+		got, res, err := applyReplacements(content, findings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "[X\nY|P\nQ]\n"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+		if res.numFixed != 1 || res.numSkipped != 0 {
+			t.Errorf("got numFixed=%d numSkipped=%d, want 1, 0", res.numFixed, res.numSkipped)
+		}
+	})
+
+	t.Run("multiline edits touching at same cursor and EOF insertion", func(t *testing.T) {
+		t.Parallel()
+		content := "abcdef\nghijkl\nmnopqr\n"
+		findings := []findingToFix{
+			{
+				check: "ml",
+				edits: []Edit{
+					{Span: Span{Start: Cursor{Line: 1, Col: 3}, End: Cursor{Line: 2, Col: 3}}, Replacement: "111"},
+					{Span: Span{Start: Cursor{Line: 2, Col: 3}, End: Cursor{Line: 2, Col: 5}}, Replacement: "222\n333"},
+					{Span: Span{Start: Cursor{Line: 3}}, Replacement: "LAST\n"},
+					{Span: Span{Start: Cursor{Line: 4, Col: 1}, End: Cursor{Line: 4, Col: 1}}, Replacement: "EOF"},
+				},
+			},
+		}
+		got, res, err := applyReplacements(content, findings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "ab111222\n333kl\nLAST\nEOF"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+		if res.numFixed != 1 || res.numSkipped != 0 {
+			t.Errorf("got numFixed=%d numSkipped=%d, want 1, 0", res.numFixed, res.numSkipped)
+		}
+	})
+
+	t.Run("non-ASCII UTF-8 byte columns on same line", func(t *testing.T) {
+		t.Parallel()
+		// "hi " (3) + "🚨" (4 -> cols 4..8) + " and " (5 -> cols 8..13) + "🔥" (4 -> cols 13..17) + " end\n"
+		content := "hi 🚨 and 🔥 end\n"
+		findings := []findingToFix{
+			{
+				check: "emoji",
+				edits: []Edit{
+					{Span: Span{Start: Cursor{Line: 1, Col: 4}, End: Cursor{Line: 1, Col: 8}}, Replacement: "WARN"},
+					{Span: Span{Start: Cursor{Line: 1, Col: 13}, End: Cursor{Line: 1, Col: 17}}, Replacement: "HOT"},
+					{Span: Span{Start: Cursor{Line: 1, Col: 18}, End: Cursor{Line: 1, Col: 18}}, Replacement: "🎉"},
+				},
+			},
+		}
+		got, _, err := applyReplacements(content, findings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "hi WARN and HOT 🎉end\n"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("all-or-nothing 3-finding conflict does not block third finding", func(t *testing.T) {
+		t.Parallel()
+		var sb strings.Builder
+		for i := 1; i <= 20; i++ {
+			fmt.Fprintf(&sb, "line%02d\n", i)
+		}
+		content := sb.String()
+
+		// F1 sorts first (line 1), occupying lines 1 and 20.
+		// F2 sorts BEFORE F3 (line 10 col 1-5 < line 10 col 5-7), but F2's
+		// second edit conflicts with F1 on line 20. F2 must be skipped
+		// all-or-nothing without reserving line 10, so F3 applies in pass 1.
+		f1 := findingToFix{
+			check: "f1",
+			edits: []Edit{
+				{Span: Span{Start: Cursor{Line: 1}}, Replacement: "F1_TOP\n"},
+				{Span: Span{Start: Cursor{Line: 20, Col: 1}, End: Cursor{Line: 20, Col: 5}}, Replacement: "F1__"},
+			},
+		}
+		f2 := findingToFix{
+			check: "f2",
+			edits: []Edit{
+				{Span: Span{Start: Cursor{Line: 10, Col: 1}, End: Cursor{Line: 10, Col: 5}}, Replacement: "F2__"},
+				{Span: Span{Start: Cursor{Line: 20, Col: 5}, End: Cursor{Line: 20, Col: 7}}, Replacement: "99"},
+			},
+		}
+		f3 := singleEditFix("f3", Span{Start: Cursor{Line: 10, Col: 5}, End: Cursor{Line: 10, Col: 7}}, "XX")
+
+		perms := [][]findingToFix{
+			{f1, f2, f3},
+			{f1, f3, f2},
+			{f2, f1, f3},
+			{f2, f3, f1},
+			{f3, f1, f2},
+			{f3, f2, f1},
+		}
+		want := strings.Replace(content, "line01\n", "F1_TOP\n", 1)
+		want = strings.Replace(want, "line10\n", "lineXX\n", 1)
+		want = strings.Replace(want, "line20\n", "F1__20\n", 1)
+		for idx, p := range perms {
+			got, res, err := applyReplacements(content, p)
+			if err != nil {
+				t.Fatalf("perm %d: unexpected error: %v", idx, err)
+			}
+			if got != want {
+				t.Errorf("perm %d: content mismatch (-want +got):\n%s", idx, cmp.Diff(want, got))
+			}
+			if res.numFixed != 2 || res.numSkipped != 1 || cmp.Diff([]string{"f2"}, res.skippedChecks) != "" {
+				t.Errorf("perm %d: got res=%+v, want numFixed=2 numSkipped=1 skippedChecks=[f2]", idx, res)
+			}
+		}
+	})
+
+	t.Run("whole-file edit and multi-edit tie-breaking", func(t *testing.T) {
+		t.Parallel()
+		content := "a\nb\nc\n"
+		whole := findingToFix{check: "z", edits: []Edit{{Replacement: "WHOLE\n"}}}
+		multi := findingToFix{
+			check: "a",
+			edits: []Edit{
+				{Span: Span{Start: Cursor{Line: 1}}, Replacement: "A\n"},
+				{Span: Span{Start: Cursor{Line: 3}}, Replacement: "C\n"},
+			},
+		}
+		for _, order := range [][]findingToFix{{whole, multi}, {multi, whole}} {
+			got, res, err := applyReplacements(content, order)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != "WHOLE\n" || cmp.Diff([]string{"a"}, res.skippedChecks) != "" {
+				t.Errorf("got (%q, %v), want (%q, [a])", got, res.skippedChecks, "WHOLE\n")
+			}
+		}
+
+		// Two multi-edit findings with same first edit break ties by second edit.
+		m1 := findingToFix{
+			check: "z",
+			edits: []Edit{
+				{Span: Span{Start: Cursor{Line: 2}}, Replacement: "B1\n"},
+				{Span: Span{Start: Cursor{Line: 1}}, Replacement: "A1\n"},
+			},
+		}
+		m2 := findingToFix{
+			check: "a",
+			edits: []Edit{
+				{Span: Span{Start: Cursor{Line: 1}}, Replacement: "A2\n"},
+				{Span: Span{Start: Cursor{Line: 3}}, Replacement: "C2\n"},
+			},
+		}
+		for _, order := range [][]findingToFix{{m1, m2}, {m2, m1}} {
+			got, res, err := applyReplacements(content, order)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != "A1\nB1\nc\n" || cmp.Diff([]string{"a"}, res.skippedChecks) != "" {
+				t.Errorf("got (%q, %v), want (%q, [a])", got, res.skippedChecks, "A1\nB1\nc\n")
+			}
+		}
+	})
+
+	t.Run("bounds checked for all edits even when earlier edit is valid or conflicting", func(t *testing.T) {
+		t.Parallel()
+		content := "one\ntwo\n"
+		// Second edit has line beyond EOF, even though edit 0 overlaps "first".
+		_, _, err := applyReplacements(content, []findingToFix{
+			singleEditFix("first", Span{Start: Cursor{Line: 1}}, "ONE\n"),
+			{
+				check: "bad_line",
+				edits: []Edit{
+					{Span: Span{Start: Cursor{Line: 1}}, Replacement: "X\n"},
+					{Span: Span{Start: Cursor{Line: 10}}, Replacement: "Y\n"},
+				},
+			},
+		})
+		wantLineErr := `check "bad_line" emitted finding with span (lines 10-10) beyond end of file (2 lines)`
+		if err == nil || err.Error() != wantLineErr {
+			t.Errorf("got err=%v, want %q", err, wantLineErr)
+		}
+
+		// Second edit has column beyond EOL.
+		_, _, err = applyReplacements(content, []findingToFix{
+			{
+				check: "bad_col",
+				edits: []Edit{
+					{Span: Span{Start: Cursor{Line: 1, Col: 1}, End: Cursor{Line: 1, Col: 2}}, Replacement: "O"},
+					{Span: Span{Start: Cursor{Line: 2, Col: 1}, End: Cursor{Line: 2, Col: 50}}, Replacement: "T"},
+				},
+			},
+		})
+		wantColErr := `check "bad_col" emitted finding with column out of bounds on lines 2-2`
+		if err == nil || err.Error() != wantColErr {
+			t.Errorf("got err=%v, want %q", err, wantColErr)
+		}
+	})
+
+	t.Run("same normalized zero-length EOF span orders deterministically by replacement", func(t *testing.T) {
+		t.Parallel()
+		content := "one\ntwo\n"
+		// On the empty trailing line 3, an implicit-EOL edit (line 3) and a
+		// zero-length insertion (3:1-3:1) both normalize to [3:1, 3:1).
+		eA := Edit{Span: Span{Start: Cursor{Line: 3}, End: Cursor{Line: 3}}, Replacement: "A"}
+		eB := Edit{Span: Span{Start: Cursor{Line: 3, Col: 1}, End: Cursor{Line: 3, Col: 1}}, Replacement: "B"}
+		for _, order := range [][]Edit{{eA, eB}, {eB, eA}} {
+			got, _, err := applyReplacements(content, []findingToFix{{check: "eof", edits: order}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != "one\ntwo\nAB" {
+				t.Errorf("order %+v: got %q, want %q", order, got, "one\ntwo\nAB")
+			}
+		}
+	})
+}
+
+func TestFix_MultiEdit_Convergence(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	var sb strings.Builder
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&sb, "line%02d\n", i)
+	}
+	writeFile(t, root, "file.txt", sb.String())
+	writeFile(t, root, "shac.star", `
+def f1(ctx):
+    lines = str(ctx.io.read_file("file.txt")).splitlines()
+    if lines[0] == "line01":
+        ctx.emit.finding(
+            level = "error",
+            message = "f1",
+            filepath = "file.txt",
+            line = 1,
+            edits = [
+                shac.edit("F1_TOP\n", line = 1),
+                shac.edit("F1__", line = 20, col = 1, end_col = 5),
+            ],
+        )
+
+def f2(ctx):
+    lines = str(ctx.io.read_file("file.txt")).splitlines()
+    if lines[9].startswith("line"):
+        ctx.emit.finding(
+            level = "error",
+            message = "f2",
+            filepath = "file.txt",
+            line = 10,
+            edits = [
+                shac.edit("F2__", line = 10, col = 1, end_col = 5),
+                shac.edit("99", line = 20, col = 5, end_col = 7),
+            ],
+        )
+
+def f3(ctx):
+    lines = str(ctx.io.read_file("file.txt")).splitlines()
+    if lines[9].endswith("10"):
+        ctx.emit.finding(
+            level = "error",
+            message = "f3",
+            filepath = "file.txt",
+            line = 10,
+            edits = [
+                shac.edit("XX", line = 10, col = 5, end_col = 7),
+            ],
+        )
+
+shac.register_check(f1)
+shac.register_check(f2)
+shac.register_check(f3)
+`)
+
+	var mu sync.Mutex
+	runs := map[string]int{}
+	o := Options{
+		Dir:    root,
+		config: "../config/valid.textproto",
+		checkStarted: func(name string) {
+			mu.Lock()
+			defer mu.Unlock()
+			runs[name]++
+		},
+	}
+	if err := Fix(t.Context(), &o, true, nil); err != nil {
+		t.Fatalf("Fix() failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(filepath.Join(root, "file.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(sb.String(), "line01\n", "F1_TOP\n", 1)
+	want = strings.Replace(want, "line10\n", "F2__XX\n", 1)
+	want = strings.Replace(want, "line20\n", "F1__99\n", 1)
+	if diff := cmp.Diff(want, string(gotBytes)); diff != "" {
+		t.Errorf("file.txt mismatch (-want +got):\n%s", diff)
+	}
+	// F1 and F3 apply in pass 1; only F2 is re-run in pass 2.
+	wantRuns := map[string]int{"f1": 1, "f2": 2, "f3": 1}
+	if diff := cmp.Diff(wantRuns, runs); diff != "" {
+		t.Errorf("check run counts mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestFix_MultiEdit_MoreThanFivePasses(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	// 7 findings all inserting an import on line 1 while editing distinct lines
+	// serialize across 7 passes (exceeding the old maxFixPasses = 5 limit).
+	writeFile(t, root, "file.py", "a\nb\nc\nd\ne\nf\ng\n")
+	writeFile(t, root, "shac.star", `
+def add_imports(ctx):
+    lines = str(ctx.io.read_file("file.py")).splitlines()
+    for name in ("a", "b", "c", "d", "e", "f", "g"):
+        imp = "import " + name
+        if imp not in lines:
+            idx = lines.index(name) + 1
+            ctx.emit.finding(
+                level = "error",
+                message = "missing " + imp,
+                filepath = "file.py",
+                line = idx,
+                edits = [
+                    shac.edit(imp + "\n", line = 1, col = 1, end_col = 1),
+                    shac.edit(name + ".run()\n", line = idx),
+                ],
+            )
+
+shac.register_check(add_imports)
+`)
+	if err := Fix(t.Context(), &Options{Dir: root, config: "../config/valid.textproto"}, true, nil); err != nil {
+		t.Fatalf("Fix() failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "file.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "import g\nimport f\nimport e\nimport d\nimport c\nimport b\nimport a\n" +
+		"a.run()\nb.run()\nc.run()\nd.run()\ne.run()\nf.run()\ng.run()\n"
+	if diff := cmp.Diff(want, string(got)); diff != "" {
+		t.Errorf("file.py mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestFix_MultiEdit_FormatterAndFixLevel(t *testing.T) {
+	t.Parallel()
+
+	star := `
+def fmt_multi(ctx):
+    text = str(ctx.io.read_file("file.txt"))
+    if text == "a=1\nb=2\n":
+        # Omit message on formatter=True check with edits.
+        ctx.emit.finding(
+            level = "error",
+            filepath = "file.txt",
+            edits = [
+                shac.edit(" = ", line = 1, col = 2, end_col = 3),
+                shac.edit(" = ", line = 2, col = 2, end_col = 3),
+            ],
+        )
+
+def lint_notice(ctx):
+    text = str(ctx.io.read_file("file.txt"))
+    if "b = 2" in text:
+        ctx.emit.finding(
+            level = "notice",
+            message = "optional rename",
+            filepath = "file.txt",
+            edits = [shac.edit("B", line = 2, col = 1, end_col = 2)],
+        )
+    # Empty edits list should never be collected as a fix.
+    ctx.emit.finding(
+        level = "warning",
+        message = "no edits",
+        filepath = "file.txt",
+        edits = [],
+    )
+
+shac.register_check(shac.check(fmt_multi, formatter = True))
+shac.register_check(lint_notice)
+`
+
+	t.Run("shac fmt --emit with stdin", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "file.txt", "on disk\n")
+		writeFile(t, root, "shac.star", star)
+		var out strings.Builder
+		o := Options{
+			Dir:    root,
+			config: "../config/valid.textproto",
+			Files:  []string{filepath.Join(root, "file.txt")},
+			Stdin:  []byte("a=1\nb=2\n"),
+			Filter: CheckFilter{FormatterFiltering: OnlyFormatters},
+		}
+		if err := Fix(t.Context(), &o, true, &out); err != nil {
+			t.Fatalf("Fix() failed: %v", err)
+		}
+		if out.String() != "a = 1\nb = 2\n" {
+			t.Errorf("emitted = %q, want %q", out.String(), "a = 1\nb = 2\n")
+		}
+		disk, err := os.ReadFile(filepath.Join(root, "file.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(disk) != "on disk\n" {
+			t.Errorf("disk file was modified: %q", string(disk))
+		}
+	})
+
+	t.Run("formatter-first phase with FixLevel Warning", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "file.txt", "a=1\nb=2\n")
+		writeFile(t, root, "shac.star", star)
+		var mu sync.Mutex
+		runs := map[string]int{}
+		rep := &reportEmitNoPrint{t: t}
+		o := Options{
+			Dir:      root,
+			config:   "../config/valid.textproto",
+			Report:   rep,
+			FixLevel: Warning,
+			checkStarted: func(name string) {
+				mu.Lock()
+				defer mu.Unlock()
+				runs[name]++
+			},
+		}
+		if err := Fix(t.Context(), &o, true, nil); err != nil {
+			t.Fatalf("Fix() failed: %v", err)
+		}
+		disk, err := os.ReadFile(filepath.Join(root, "file.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Formatter fixed both lines; notice-level multi-edit was NOT applied.
+		if string(disk) != "a = 1\nb = 2\n" {
+			t.Errorf("disk = %q, want %q", string(disk), "a = 1\nb = 2\n")
+		}
+		// Formatter ran twice (fix + confirm); lint_notice ran only once on the
+		// formatted file.
+		wantRuns := map[string]int{"fmt_multi": 2, "lint_notice": 1}
+		if diff := cmp.Diff(wantRuns, runs); diff != "" {
+			t.Errorf("check run counts mismatch (-want +got):\n%s", diff)
+		}
+		if len(rep.findings) != 2 {
+			t.Errorf("got %d remaining findings, want 2: %+v", len(rep.findings), rep.findings)
+		}
+	})
 }

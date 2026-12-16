@@ -32,25 +32,30 @@ import (
 
 // maxFixPasses bounds the number of times Fix re-runs checks in order to apply
 // findings that were skipped in a previous pass because they overlapped with a
-// finding that was applied. Well-behaved checks converge in two passes (e.g. a
-// whole-file formatter followed by a line-range fixer), and checks whose fixes
-// don't make progress are detected by comparing file contents between passes,
-// so this limit only exists as a safety net.
-const maxFixPasses = 5
+// finding that was applied. Multi-edit findings (such as adding an import or
+// include at line 1 alongside an edit elsewhere) can serialize one finding per
+// pass on line 1, while checks whose fixes don't make progress are already
+// caught immediately by comparing file contents between passes, so this limit
+// only exists as a safety net.
+const maxFixPasses = 20
 
 // Fix loads a main shac.star file from a root directory and runs checks defined
 // in it, then applies suggested fixes to files on disk.
 //
-// Only findings with a single replacement and a level at or above o.FixLevel
-// are fixed.
+// Only findings with a single unambiguous fix (either a single entry in
+// `replacements` or a non-empty `edits` sequence) and a level at or above
+// o.FixLevel are fixed. A finding's `edits` are applied atomically
+// (all-or-nothing).
 //
-// Findings whose spans overlap are not applied together, since the later
-// finding's replacement was computed against file contents that the earlier
-// finding's replacement changes. Instead, only non-overlapping findings are
-// applied in each pass, and the checks that had findings skipped are re-run
-// until nothing is skipped. An error is returned if the fixes don't converge:
-// either because a pass leaves the fixed files in a state already seen after
-// an earlier pass (a no-op or oscillating fix), or because maxFixPasses is
+// Findings whose edits overlap in line range are not applied together, since
+// the later finding's fix was computed against file contents that the earlier
+// finding changes. Inter-finding overlap is checked per edit (not by bounding
+// box across distant edits); if any edit of a finding conflicts with an
+// already-accepted finding, the entire finding is skipped without reserving its
+// other lines, and the checks that had findings skipped are re-run until
+// nothing is skipped. An error is returned if the fixes don't converge: either
+// because a pass leaves the fixed files in a state already seen after an
+// earlier pass (a no-op or oscillating fix), or because maxFixPasses is
 // reached.
 //
 // If o.Report is set, the findings that remain once everything is fixed are
@@ -447,6 +452,10 @@ func fixFindings(path string, b []byte, findings []findingToFix, w io.Writer) (f
 
 // applyReplacements applies non-overlapping findings to content and returns the
 // updated content along with which findings were fixed and skipped.
+//
+// Each finding's edits are treated atomically: if any edit of a finding shares
+// a line with any edit of an already-accepted finding, the entire finding is
+// skipped without reserving its non-conflicting lines.
 func applyReplacements(content string, findings []findingToFix) (string, fileFixResult, error) {
 	var res fileFixResult
 	lines := strings.SplitAfter(content, "\n")
@@ -457,95 +466,198 @@ func applyReplacements(content string, findings []findingToFix) (string, fileFix
 		numLines--
 	}
 
-	// Sort findings by start position in order to skip findings that overlap
-	// with previous ones, breaking ties deterministically so that overlapping
-	// findings from different checks are applied in a stable order rather than
-	// goroutine completion order. Whole-file findings (Start.Line == 0) sort
-	// first so full-file replacements take precedence over single-line edits.
-	effectiveEndCol := func(f findingToFix, endLine int) int {
-		if f.span.End.Col != 0 || endLine < 1 || endLine > len(lines) {
-			return f.span.End.Col
+	// Copy and sort each finding's edits in ascending span order so callers'
+	// slices are untouched and findings compare canonically regardless of the
+	// order their edits were emitted.
+	prepared := make([]findingToFix, 0, len(findings))
+	for _, f := range findings {
+		if len(f.edits) == 0 {
+			continue
 		}
-		return len(lines[endLine-1]) + 1
+		sortedEdits := slices.Clone(f.edits)
+		slices.SortFunc(sortedEdits, func(a, b Edit) int {
+			return cmp.Or(
+				compareEditSpan(a.Span, b.Span, lines),
+				cmp.Compare(a.Replacement, b.Replacement),
+			)
+		})
+		prepared = append(prepared, findingToFix{
+			check: f.check,
+			edits: sortedEdits,
+		})
 	}
-	slices.SortStableFunc(findings, func(a, b findingToFix) int {
-		aEndLine := max(a.span.End.Line, a.span.Start.Line)
-		bEndLine := max(b.span.End.Line, b.span.Start.Line)
-		return cmp.Or(
-			cmp.Compare(a.span.Start.Line, b.span.Start.Line),
-			cmp.Compare(max(a.span.Start.Col, 1), max(b.span.Start.Col, 1)),
-			cmp.Compare(aEndLine, bEndLine),
-			cmp.Compare(effectiveEndCol(a, aEndLine), effectiveEndCol(b, bEndLine)),
-			cmp.Compare(a.check, b.check),
-			cmp.Compare(a.replacement, b.replacement),
-		)
+
+	// Sort findings deterministically across their ordered edits so that
+	// overlapping findings from different checks are applied in a stable order
+	// rather than goroutine completion order. Whole-file edits (Start.Line == 0)
+	// sort first so full-file replacements take precedence over line edits.
+	slices.SortStableFunc(prepared, func(a, b findingToFix) int {
+		for i := range min(len(a.edits), len(b.edits)) {
+			if c := compareEditSpan(a.edits[i].Span, b.edits[i].Span, lines); c != 0 {
+				return c
+			}
+		}
+		if c := cmp.Compare(len(a.edits), len(b.edits)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.check, b.check); c != 0 {
+			return c
+		}
+		for i := range len(a.edits) {
+			if c := cmp.Compare(a.edits[i].Replacement, b.edits[i].Replacement); c != 0 {
+				return c
+			}
+		}
+		return 0
 	})
 
-	var normalized []findingToFix
-	maxLine := 0
-	for _, finding := range findings {
-		// Validate before normalizing because normalize() indexes into lines.
-		endLine := finding.span.End.Line
-		if endLine == 0 {
-			endLine = finding.span.Start.Line
-		}
-		// The empty element after a trailing newline is a valid line to
-		// target because it allows inserting text at the end of the file.
-		if finding.span.Start.Line > len(lines) || endLine > len(lines) {
-			lineCount := fmt.Sprintf("%d lines", numLines)
-			if numLines == 1 {
-				lineCount = "1 line"
+	var acceptedEdits []Edit
+	var occupied []lineRange
+	for _, f := range prepared {
+		// Validate and normalize ALL edits in the finding before checking
+		// inter-finding overlap.
+		for j := range f.edits {
+			ed := &f.edits[j]
+			// Validate before normalizing because normalize() indexes into lines.
+			endLine := ed.Span.End.Line
+			if endLine == 0 {
+				endLine = ed.Span.Start.Line
 			}
-			return "", fileFixResult{}, fmt.Errorf(
-				"check %q emitted finding with span (lines %d-%d) beyond end of file (%s)",
-				finding.check, finding.span.Start.Line, endLine, lineCount)
-		}
-		finding.normalize(lines)
-		startLineLen := len(lines[finding.span.Start.Line-1])
-		endLineLen := len(lines[finding.span.End.Line-1])
-		if finding.span.Start.Col-1 > startLineLen || finding.span.End.Col-1 > endLineLen {
-			return "", fileFixResult{}, fmt.Errorf(
-				"check %q emitted finding with column out of bounds on lines %d-%d",
-				finding.check, finding.span.Start.Line, finding.span.End.Line)
+			// The empty element after a trailing newline is a valid line to
+			// target because it allows inserting text at the end of the file.
+			if ed.Span.Start.Line > len(lines) || endLine > len(lines) {
+				lineCount := fmt.Sprintf("%d lines", numLines)
+				if numLines == 1 {
+					lineCount = "1 line"
+				}
+				return "", fileFixResult{}, fmt.Errorf(
+					"check %q emitted finding with span (lines %d-%d) beyond end of file (%s)",
+					f.check, ed.Span.Start.Line, endLine, lineCount)
+			}
+			ed.normalize(lines)
+			startLineLen := len(lines[ed.Span.Start.Line-1])
+			endLineLen := len(lines[ed.Span.End.Line-1])
+			if ed.Span.Start.Col-1 > startLineLen || ed.Span.End.Col-1 > endLineLen {
+				return "", fileFixResult{}, fmt.Errorf(
+					"check %q emitted finding with column out of bounds on lines %d-%d",
+					f.check, ed.Span.Start.Line, ed.Span.End.Line)
+			}
 		}
 
-		// Skip fixing any findings that overlap with previous findings. We
-		// could theoretically fix multiple findings on the same line as long as
-		// their column ranges don't overlap, but such changes are much more
-		// likely to conflict. Skipped findings are counted so that the caller
-		// can re-run the checks and apply them in a subsequent pass.
-		if finding.span.Start.Line <= maxLine {
+		// Skip fixing any finding if ANY of its edits overlaps in line range
+		// with an edit of an already-accepted finding. Checking per edit (not
+		// bounding box) lets non-conflicting findings between distant edits
+		// apply in the same pass, while skipping all-or-nothing avoids partial
+		// fixes or reserving lines for a skipped finding.
+		conflicts := false
+		for _, ed := range f.edits {
+			if overlapsAnyLineRange(occupied, lineRange{start: ed.Span.Start.Line, end: ed.Span.End.Line}) {
+				conflicts = true
+				break
+			}
+		}
+		if conflicts {
 			res.numSkipped++
-			res.skippedChecks = append(res.skippedChecks, finding.check)
+			res.skippedChecks = append(res.skippedChecks, f.check)
 			continue
 		}
 
-		if finding.span.End.Line > maxLine {
-			maxLine = finding.span.End.Line
+		for _, ed := range f.edits {
+			occupied = addLineRange(occupied, lineRange{start: ed.Span.Start.Line, end: ed.Span.End.Line})
 		}
-		normalized = append(normalized, finding)
+		acceptedEdits = append(acceptedEdits, f.edits...)
 		res.numFixed++
 	}
 
-	// Reverse findings so earlier findings' line numbers won't be affected by
-	// applying later findings.
-	slices.Reverse(normalized)
+	// Sort all accepted normalized edits in ascending span order and reverse so
+	// edits are applied from bottom-right to top-left without invalidating
+	// earlier edits' line numbers or column offsets (including multiple
+	// non-overlapping edits on the same line and zero-length insertions).
+	slices.SortFunc(acceptedEdits, func(a, b Edit) int {
+		return cmp.Or(
+			cmp.Compare(a.Span.Start.Line, b.Span.Start.Line),
+			cmp.Compare(a.Span.Start.Col, b.Span.Start.Col),
+			cmp.Compare(a.Span.End.Line, b.Span.End.Line),
+			cmp.Compare(a.Span.End.Col, b.Span.End.Col),
+			cmp.Compare(a.Replacement, b.Replacement),
+		)
+	})
+	slices.Reverse(acceptedEdits)
 
-	for _, finding := range normalized {
-		replLines := strings.SplitAfter(finding.replacement, "\n")
+	for _, ed := range acceptedEdits {
+		replLines := strings.SplitAfter(ed.Replacement, "\n")
 		// Update replacement to contain entire lines so we can replace all the
 		// affected lines in one go.
-		replLines[0] = lines[finding.span.Start.Line-1][:finding.span.Start.Col-1] + replLines[0]
-		replLines[len(replLines)-1] += lines[finding.span.End.Line-1][finding.span.End.Col-1:]
+		replLines[0] = lines[ed.Span.Start.Line-1][:ed.Span.Start.Col-1] + replLines[0]
+		replLines[len(replLines)-1] += lines[ed.Span.End.Line-1][ed.Span.End.Col-1:]
 
 		lines = slices.Replace(
 			lines,
-			finding.span.Start.Line-1,
-			finding.span.End.Line,
+			ed.Span.Start.Line-1,
+			ed.Span.End.Line,
 			replLines...)
 	}
 
 	return strings.Join(lines, ""), res, nil
+}
+
+func compareEditSpan(a, b Span, lines []string) int {
+	effectiveEndCol := func(s Span, endLine int) int {
+		if s.End.Col != 0 || endLine < 1 || endLine > len(lines) {
+			return s.End.Col
+		}
+		return len(lines[endLine-1]) + 1
+	}
+	aEndLine := max(a.End.Line, a.Start.Line)
+	bEndLine := max(b.End.Line, b.Start.Line)
+	return cmp.Or(
+		cmp.Compare(a.Start.Line, b.Start.Line),
+		cmp.Compare(max(a.Start.Col, 1), max(b.Start.Col, 1)),
+		cmp.Compare(aEndLine, bEndLine),
+		cmp.Compare(effectiveEndCol(a, aEndLine), effectiveEndCol(b, bEndLine)),
+	)
+}
+
+// lineRange is an inclusive 1-based line interval [start, end].
+type lineRange struct {
+	start int
+	end   int
+}
+
+// overlapsAnyLineRange reports whether r overlaps any range in the sorted,
+// disjoint slice occupied.
+func overlapsAnyLineRange(occupied []lineRange, r lineRange) bool {
+	idx, _ := slices.BinarySearchFunc(occupied, r.start, func(o lineRange, target int) int {
+		if o.end < target {
+			return -1
+		}
+		if o.start > target {
+			return 1
+		}
+		return 0
+	})
+	return idx < len(occupied) && occupied[idx].start <= r.end && r.start <= occupied[idx].end
+}
+
+// addLineRange inserts r into the sorted, disjoint slice occupied, merging any
+// overlapping or adjacent intervals.
+func addLineRange(occupied []lineRange, r lineRange) []lineRange {
+	idx, _ := slices.BinarySearchFunc(occupied, r.start-1, func(o lineRange, target int) int {
+		if o.end < target {
+			return -1
+		}
+		if o.start > target {
+			return 1
+		}
+		return 0
+	})
+	end := idx
+	for end < len(occupied) && occupied[end].start <= r.end+1 {
+		r.start = min(r.start, occupied[end].start)
+		r.end = max(r.end, occupied[end].end)
+		end++
+	}
+	return slices.Replace(occupied, idx, end, r)
 }
 
 type findingFile struct {
@@ -555,32 +667,50 @@ type findingFile struct {
 
 type findingToFix struct {
 	// check is the name of the check that emitted the finding.
-	check       string
-	span        Span
-	replacement string
+	check string
+	// edits holds one or more non-overlapping edits forming a single atomic fix.
+	edits []Edit
 }
 
-// normalize applies all default values to the finding's span, updating it
+// newFindingToFix converts a finding's replacements or edits into a uniform
+// findingToFix if the finding carries a single unambiguous fix.
+func newFindingToFix(check string, s Span, replacements []string, edits []Edit) (findingToFix, bool) {
+	if len(replacements) == 1 {
+		return findingToFix{
+			check: check,
+			edits: []Edit{{Span: s, Replacement: replacements[0]}},
+		}, true
+	}
+	if len(edits) > 0 {
+		return findingToFix{
+			check: check,
+			edits: slices.Clone(edits),
+		}, true
+	}
+	return findingToFix{}, false
+}
+
+// normalize applies all default values to the edit's span, updating it
 // in-place.
-func (f *findingToFix) normalize(fileLines []string) {
+func (e *Edit) normalize(fileLines []string) {
 	// If start_line is unset then all other span fields will also be unset, and
-	// the span will defaults to the whole file.
-	if f.span.Start.Line == 0 {
-		f.span.Start.Line = 1
-		f.span.End.Line = len(fileLines)
+	// the span defaults to the whole file.
+	if e.Span.Start.Line == 0 {
+		e.Span.Start.Line = 1
+		e.Span.End.Line = len(fileLines)
 	}
 	// end_line defaults to start_line.
-	if f.span.End.Line == 0 {
-		f.span.End.Line = f.span.Start.Line
+	if e.Span.End.Line == 0 {
+		e.Span.End.Line = e.Span.Start.Line
 	}
 	// start_col defaults to 1.
-	if f.span.Start.Col == 0 {
-		f.span.Start.Col = 1
+	if e.Span.Start.Col == 0 {
+		e.Span.Start.Col = 1
 	}
 	// end_col defaults to the last column of the ending line.
-	if f.span.End.Col == 0 {
-		idx := f.span.End.Line - 1
-		f.span.End.Col = len(fileLines[idx]) + 1
+	if e.Span.End.Col == 0 {
+		idx := e.Span.End.Line - 1
+		e.Span.End.Col = len(fileLines[idx]) + 1
 	}
 }
 
@@ -623,19 +753,18 @@ func (c *findingCollector) EmitFinding(ctx context.Context, check string, level 
 			return err
 		}
 	}
-	// Only findings with a single replacement will be automatically fixed.
-	// Findings with more than one replacement do not have a single fix that can
-	// be automatically chosen.
-	if len(replacements) == 1 && level.AtLeast(c.minLevel) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		key := findingFile{root: root, path: filepath.FromSlash(file)}
-		c.findingsByFile[key] = append(c.findingsByFile[key], findingToFix{
-			check:       check,
-			span:        s,
-			replacement: replacements[0],
-		})
-		c.countsByCheck[check]++
+	// Only findings with a single unambiguous fix (a single replacement or a
+	// non-empty multi-edit list) are automatically fixed. Findings with more
+	// than one entry in replacements represent alternative fixes that cannot be
+	// automatically chosen.
+	if level.AtLeast(c.minLevel) {
+		if f, ok := newFindingToFix(check, s, replacements, edits); ok {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			key := findingFile{root: root, path: filepath.FromSlash(file)}
+			c.findingsByFile[key] = append(c.findingsByFile[key], f)
+			c.countsByCheck[check]++
+		}
 	}
 	return nil
 }
