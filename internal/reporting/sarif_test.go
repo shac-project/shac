@@ -324,8 +324,8 @@ func TestSarifReportMultiEdit(t *testing.T) {
 						ArtifactLocation: &sarif.ArtifactLocation{Uri: "foo.md"},
 						Replacements: []*sarif.Replacement{
 							{
-								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 6, EndColumn: 6},
-								InsertedContent: &sarif.ArtifactContent{Text: "!"},
+								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 4, EndColumn: 6},
+								InsertedContent: &sarif.ArtifactContent{Text: "🚨!"},
 							},
 							{
 								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 2, StartColumn: 7, EndColumn: 3},
@@ -460,7 +460,7 @@ func TestSarifReportMultiEdit(t *testing.T) {
 		}
 	})
 
-	t.Run("col=1 pure insertion expands to cover line unless EOF or shared line", func(t *testing.T) {
+	t.Run("col=1 pure insertion expands to whole line when standalone, or one rune on shared line", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		if err := os.WriteFile(filepath.Join(root, "foo.cc"), []byte("#include <string>\nvoid f(std::string s) {\n  use(s);\n}\n"), 0o600); err != nil {
@@ -474,7 +474,7 @@ func TestSarifReportMultiEdit(t *testing.T) {
 				Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 1}, End: engine.Cursor{Line: 1, Col: 1}},
 				Replacement: "#include <utility>\n",
 			},
-			// Col=1 insertion on line 3 shared with another edit on line 3 -> kept as 3:1-3:1.
+			// Col=1 insertion on line 3 shared with another edit on line 3 -> expanded right by one rune.
 			{
 				Span:        engine.Span{Start: engine.Cursor{Line: 3, Col: 1}, End: engine.Cursor{Line: 3, Col: 1}},
 				Replacement: "  ",
@@ -510,8 +510,8 @@ func TestSarifReportMultiEdit(t *testing.T) {
 								InsertedContent: &sarif.ArtifactContent{Text: "#include <utility>\n#include <string>\n"},
 							},
 							{
-								DeletedRegion:   &sarif.Region{StartLine: 3, EndLine: 3, StartColumn: 1, EndColumn: 1},
-								InsertedContent: &sarif.ArtifactContent{Text: "  "},
+								DeletedRegion:   &sarif.Region{StartLine: 3, EndLine: 3, StartColumn: 1, EndColumn: 2},
+								InsertedContent: &sarif.ArtifactContent{Text: "   "},
 							},
 							{
 								DeletedRegion:   &sarif.Region{StartLine: 3, EndLine: 3, StartColumn: 7, EndColumn: 8},
@@ -531,7 +531,7 @@ func TestSarifReportMultiEdit(t *testing.T) {
 		}
 	})
 
-	t.Run("col=1 insertion not expanded when file missing or touched by multiline edit", func(t *testing.T) {
+	t.Run("col=1 insertion with multiline edit, no trailing newline, or missing file", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("one\ntwo"), 0o600); err != nil {
@@ -539,7 +539,8 @@ func TestSarifReportMultiEdit(t *testing.T) {
 		}
 		var buf bytes.Buffer
 		sr := &SarifReport{Out: &buf}
-		// Multiline edit ends on line 2, so col=1 insertion on line 2 must not expand.
+		// Multiline edit ends at 2:1, before the first byte of line 2, so the
+		// col=1 insertion on line 2 can still expand to the whole line.
 		mlEdits := []engine.Edit{
 			{
 				Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 1}, End: engine.Cursor{Line: 2, Col: 1}},
@@ -582,8 +583,8 @@ func TestSarifReportMultiEdit(t *testing.T) {
 		}
 		gotC1 := doc.Runs[0].Results[0].Fixes[0].ArtifactChanges[0].Replacements[1]
 		wantC1 := &sarif.Replacement{
-			DeletedRegion:   &sarif.Region{StartLine: 2, EndLine: 2, StartColumn: 1, EndColumn: 1},
-			InsertedContent: &sarif.ArtifactContent{Text: "pre:"},
+			DeletedRegion:   &sarif.Region{StartLine: 2, EndLine: 2},
+			InsertedContent: &sarif.ArtifactContent{Text: "pre:two"},
 		}
 		if d := cmp.Diff(wantC1, gotC1, protocmp.Transform()); d != "" {
 			t.Errorf("c1 diff (-want +got):\n%s", d)
@@ -637,6 +638,325 @@ func TestSarifReportMultiEdit(t *testing.T) {
 		}
 		if d := cmp.Diff(want, got, protocmp.Transform()); d != "" {
 			t.Errorf("replacement diff (-want +got):\n%s", d)
+		}
+	})
+
+	t.Run("mid-line and adjacent zero-length insertions", func(t *testing.T) {
+		t.Parallel()
+		// Lines 8 and 10 are empty.
+		const content = "      int x);\nab\r\nabcd\nab\nabc\nabc\n🚨\n\nx\n\n"
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "foo.cc"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tests := []struct {
+			name  string
+			edits []engine.Edit
+			want  []*sarif.Replacement
+		}{
+			{
+				name: "mid-line expands left",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 13}, End: engine.Cursor{Line: 1, Col: 13}},
+						Replacement: " override",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 12, EndColumn: 13},
+						InsertedContent: &sarif.ArtifactContent{Text: ") override"},
+					},
+				},
+			},
+			{
+				name: "before CRLF expands left",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 2, Col: 3}, End: engine.Cursor{Line: 2, Col: 3}},
+						Replacement: "!",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 2, EndLine: 2, StartColumn: 2, EndColumn: 3},
+						InsertedContent: &sarif.ArtifactContent{Text: "b!"},
+					},
+				},
+			},
+			{
+				name: "left blocked falls back to right",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 3, Col: 1}, End: engine.Cursor{Line: 3, Col: 3}},
+						Replacement: "X",
+					},
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 3, Col: 3}, End: engine.Cursor{Line: 3, Col: 3}},
+						Replacement: "Y",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 3, EndLine: 3, StartColumn: 1, EndColumn: 3},
+						InsertedContent: &sarif.ArtifactContent{Text: "X"},
+					},
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 3, EndLine: 3, StartColumn: 3, EndColumn: 4},
+						InsertedContent: &sarif.ArtifactContent{Text: "Yc"},
+					},
+				},
+			},
+			{
+				name: "unsorted adjacent insertions stay disjoint",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 4, Col: 2}, End: engine.Cursor{Line: 4, Col: 2}},
+						Replacement: "Y",
+					},
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 4, Col: 1}, End: engine.Cursor{Line: 4, Col: 1}},
+						Replacement: "X",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 4, EndLine: 4, StartColumn: 2, EndColumn: 3},
+						InsertedContent: &sarif.ArtifactContent{Text: "Yb"},
+					},
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 4, EndLine: 4, StartColumn: 1, EndColumn: 2},
+						InsertedContent: &sarif.ArtifactContent{Text: "Xa"},
+					},
+				},
+			},
+			{
+				name: "blocked on both sides stays unexpanded",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 5, Col: 1}, End: engine.Cursor{Line: 5, Col: 2}},
+						Replacement: "A",
+					},
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 5, Col: 2}, End: engine.Cursor{Line: 5, Col: 2}},
+						Replacement: "B",
+					},
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 5, Col: 2}, End: engine.Cursor{Line: 5, Col: 3}},
+						Replacement: "C",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 5, EndLine: 5, StartColumn: 1, EndColumn: 2},
+						InsertedContent: &sarif.ArtifactContent{Text: "A"},
+					},
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 5, EndLine: 5, StartColumn: 2, EndColumn: 2},
+						InsertedContent: &sarif.ArtifactContent{Text: "B"},
+					},
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 5, EndLine: 5, StartColumn: 2, EndColumn: 3},
+						InsertedContent: &sarif.ArtifactContent{Text: "C"},
+					},
+				},
+			},
+			{
+				name: "col=1 blocked on right stays unexpanded",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 6, Col: 1}, End: engine.Cursor{Line: 6, Col: 1}},
+						Replacement: "A",
+					},
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 6, Col: 1}, End: engine.Cursor{Line: 6, Col: 3}},
+						Replacement: "B",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 6, EndLine: 6, StartColumn: 1, EndColumn: 1},
+						InsertedContent: &sarif.ArtifactContent{Text: "A"},
+					},
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 6, EndLine: 6, StartColumn: 1, EndColumn: 3},
+						InsertedContent: &sarif.ArtifactContent{Text: "B"},
+					},
+				},
+			},
+			{
+				name: "mid-rune byte offset stays unexpanded",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 7, Col: 2}, End: engine.Cursor{Line: 7, Col: 2}},
+						Replacement: "!",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 7, EndLine: 7, StartColumn: 2, EndColumn: 2},
+						InsertedContent: &sarif.ArtifactContent{Text: "!"},
+					},
+				},
+			},
+			{
+				name: "standalone on empty line expands to whole line",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 8, Col: 1}, End: engine.Cursor{Line: 8, Col: 1}},
+						Replacement: "new",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 8, EndLine: 8},
+						InsertedContent: &sarif.ArtifactContent{Text: "new\n"},
+					},
+				},
+			},
+			{
+				name: "empty line after multiline edit expands to whole line",
+				edits: []engine.Edit{
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 9, Col: 1}, End: engine.Cursor{Line: 10, Col: 1}},
+						Replacement: "X\n",
+					},
+					{
+						Span:        engine.Span{Start: engine.Cursor{Line: 10, Col: 1}, End: engine.Cursor{Line: 10, Col: 1}},
+						Replacement: "new",
+					},
+				},
+				want: []*sarif.Replacement{
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 9, EndLine: 10, StartColumn: 1, EndColumn: 1},
+						InsertedContent: &sarif.ArtifactContent{Text: "X\n"},
+					},
+					{
+						DeletedRegion:   &sarif.Region{StartLine: 10, EndLine: 10},
+						InsertedContent: &sarif.ArtifactContent{Text: "new\n"},
+					},
+				},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var buf bytes.Buffer
+				sr := &SarifReport{Out: &buf}
+				if err := sr.EmitFinding(t.Context(), "my-check", engine.Error, "msg", root, "foo.cc", engine.Span{Start: tc.edits[0].Span.Start}, nil, tc.edits, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := sr.Close(); err != nil {
+					t.Fatal(err)
+				}
+				var doc sarif.Document
+				if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+					t.Fatal(err)
+				}
+				got := doc.Runs[0].Results[0].Fixes[0].ArtifactChanges[0].Replacements
+				if d := cmp.Diff(tc.want, got, protocmp.Transform()); d != "" {
+					t.Errorf("replacements diff (-want +got):\n%s", d)
+				}
+			})
+		}
+	})
+
+	t.Run("zero-length insertion in replacements preserves finding location", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "foo.md"), []byte("hi 🚨\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		sr := &SarifReport{Out: &buf}
+		span := engine.Span{
+			Start: engine.Cursor{Line: 1, Col: 8},
+			End:   engine.Cursor{Line: 1, Col: 8},
+		}
+		if err := sr.EmitFinding(t.Context(), "my-check", engine.Warning, "msg", root, "foo.md", span, []string{"!", "?"}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		col1Span := engine.Span{
+			Start: engine.Cursor{Line: 1, Col: 1},
+			End:   engine.Cursor{Line: 1, Col: 1},
+		}
+		if err := sr.EmitFinding(t.Context(), "my-check2", engine.Warning, "msg", root, "foo.md", col1Span, []string{"# "}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var doc sarif.Document
+		if err := protojson.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		res := doc.Runs[0].Results[0]
+		wantLoc := &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 6, EndColumn: 6}
+		if d := cmp.Diff(wantLoc, res.Locations[0].PhysicalLocation.Region, protocmp.Transform()); d != "" {
+			t.Errorf("location diff (-want +got):\n%s", d)
+		}
+		wantFixes := []*sarif.Fix{
+			{
+				ArtifactChanges: []*sarif.ArtifactChange{
+					{
+						ArtifactLocation: &sarif.ArtifactLocation{Uri: "foo.md"},
+						Replacements: []*sarif.Replacement{
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 4, EndColumn: 6},
+								InsertedContent: &sarif.ArtifactContent{Text: "🚨!"},
+							},
+						},
+					},
+				},
+			},
+			{
+				ArtifactChanges: []*sarif.ArtifactChange{
+					{
+						ArtifactLocation: &sarif.ArtifactLocation{Uri: "foo.md"},
+						Replacements: []*sarif.Replacement{
+							{
+								DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 4, EndColumn: 6},
+								InsertedContent: &sarif.ArtifactContent{Text: "🚨?"},
+							},
+						},
+					},
+				},
+			},
+		}
+		if d := cmp.Diff(wantFixes, res.Fixes, protocmp.Transform()); d != "" {
+			t.Errorf("fixes diff (-want +got):\n%s", d)
+		}
+
+		col1Res := doc.Runs[1].Results[0]
+		wantCol1Loc := &sarif.Region{StartLine: 1, EndLine: 1, StartColumn: 1, EndColumn: 1}
+		if d := cmp.Diff(wantCol1Loc, col1Res.Locations[0].PhysicalLocation.Region, protocmp.Transform()); d != "" {
+			t.Errorf("col=1 location diff (-want +got):\n%s", d)
+		}
+		wantCol1Repl := &sarif.Replacement{
+			DeletedRegion:   &sarif.Region{StartLine: 1, EndLine: 1},
+			InsertedContent: &sarif.ArtifactContent{Text: "# hi 🚨\n"},
+		}
+		if d := cmp.Diff(wantCol1Repl, col1Res.Fixes[0].ArtifactChanges[0].Replacements[0], protocmp.Transform()); d != "" {
+			t.Errorf("col=1 replacement diff (-want +got):\n%s", d)
+		}
+	})
+
+	t.Run("unexpected read error fails the finding", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		// Reading a directory fails with something other than fs.ErrNotExist.
+		if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sr := &SarifReport{}
+		edits := []engine.Edit{
+			{
+				Span:        engine.Span{Start: engine.Cursor{Line: 1, Col: 2}, End: engine.Cursor{Line: 1, Col: 2}},
+				Replacement: "!",
+			},
+		}
+		if err := sr.EmitFinding(t.Context(), "my-check", engine.Warning, "msg", root, "dir", engine.Span{}, nil, edits, nil); err == nil {
+			t.Error("EmitFinding() on an unreadable file succeeded, want error")
 		}
 	})
 }

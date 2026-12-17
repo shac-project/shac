@@ -16,6 +16,7 @@ package reporting
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -68,10 +69,32 @@ func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engi
 	}
 
 	var fixes []*sarif.Fix
+	var replFileLines []string
+	if len(replacements) > 0 && isZeroLengthInsertion(s) {
+		var err error
+		replFileLines, err = readFileLines(root, file)
+		if err != nil {
+			return err
+		}
+	}
 	for _, repl := range replacements {
+		replRegion := region
+		insertedText := repl
+		if len(replFileLines) > 0 {
+			ed := expandZeroLengthInsertion([]engine.Edit{{Span: s, Replacement: repl}}, 0, replFileLines)
+			if ed.Span != s {
+				// Allocate a distinct Region so expanding a replacement does
+				// not mutate the finding's own location region.
+				replRegion = spanToRegion(ed.Span)
+				insertedText = ed.Replacement
+				if hasColumns(replRegion) {
+					regionsToConvert = append(regionsToConvert, replRegion)
+				}
+			}
+		}
 		sarifRepl := &sarif.Replacement{
-			DeletedRegion:   region,
-			InsertedContent: &sarif.ArtifactContent{Text: repl},
+			DeletedRegion:   replRegion,
+			InsertedContent: &sarif.ArtifactContent{Text: insertedText},
 		}
 		sarifRepls, err := sr.splitReplacement(sarifRepl, root, file)
 		if err != nil {
@@ -90,37 +113,39 @@ func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engi
 		})
 	}
 	if len(edits) > 0 {
-		var fileLines []string
-		fileLinesLoaded := false
-		sarifRepls := make([]*sarif.Replacement, 0, len(edits))
-		for idx, ed := range edits {
-			editRegion := spanToRegion(ed.Span)
-			insertedText := ed.Replacement
-			// Avoid 0-length column-1 insertions, which PolyGerrit can render
-			// and apply as replacing the existing line (matching
-			// replacementsForDiff). Expand to cover the line only when the line
-			// exists (not EOF after a trailing newline), is valid UTF-8 (so
-			// protojson.Marshal succeeds in Close), and no other edit in this
-			// fix touches that line.
-			if root != "" && file != "" && isCol1Insertion(ed.Span) && !otherEditTouchesLine(edits, idx, ed.Span.Start.Line) {
-				if !fileLinesLoaded {
-					fileLinesLoaded = true
-					if b, readErr := os.ReadFile(filepath.Join(root, file)); readErr == nil {
-						fileLines = strings.SplitAfter(string(b), "\n")
-					}
+		expanded := edits
+		if slices.ContainsFunc(edits, func(e engine.Edit) bool { return isZeroLengthInsertion(e.Span) }) {
+			lines, err := readFileLines(root, file)
+			if err != nil {
+				return err
+			}
+			if len(lines) > 0 {
+				expanded = slices.Clone(edits)
+				order := make([]int, len(expanded))
+				for i := range order {
+					order[i] = i
 				}
-				lineIdx := ed.Span.Start.Line - 1
-				if lineIdx < len(fileLines) && fileLines[lineIdx] != "" && utf8.ValidString(fileLines[lineIdx]) {
-					editRegion = &sarif.Region{
-						StartLine: int32(ed.Span.Start.Line), // #nosec G115
-						EndLine:   int32(ed.Span.Start.Line), // #nosec G115
-					}
-					insertedText = ed.Replacement + fileLines[lineIdx]
+				// Expand in ascending position order and record each expanded
+				// edit so adjacent insertions do not claim the same rune, while
+				// still emitting replacements in the caller's order below.
+				slices.SortFunc(order, func(a, b int) int {
+					return cmp.Or(
+						cmp.Compare(expanded[a].Span.Start.Line, expanded[b].Span.Start.Line),
+						cmp.Compare(expanded[a].Span.Start.Col, expanded[b].Span.Start.Col),
+						cmp.Compare(a, b),
+					)
+				})
+				for _, i := range order {
+					expanded[i] = expandZeroLengthInsertion(expanded, i, lines)
 				}
 			}
+		}
+		sarifRepls := make([]*sarif.Replacement, 0, len(expanded))
+		for _, ed := range expanded {
+			editRegion := spanToRegion(ed.Span)
 			sarifRepl := &sarif.Replacement{
 				DeletedRegion:   editRegion,
-				InsertedContent: &sarif.ArtifactContent{Text: insertedText},
+				InsertedContent: &sarif.ArtifactContent{Text: ed.Replacement},
 			}
 			split, err := sr.splitReplacement(sarifRepl, root, file)
 			if err != nil {
@@ -184,8 +209,9 @@ func (sr *SarifReport) EmitFinding(ctx context.Context, check string, level engi
 			sr.regionsWithColumnsByFile = make(map[string][]*sarif.Region)
 		}
 		path := filepath.Join(root, file)
-		// Replacement fixes share the location's region, so converting it once
-		// covers both; multi-edit fixes register their own distinct regions.
+		// Unexpanded replacement fixes share the location's region, so
+		// converting it once covers both; expanded replacement fixes and
+		// multi-edit fixes register their own distinct regions.
 		sr.regionsWithColumnsByFile[path] = append(sr.regionsWithColumnsByFile[path], regionsToConvert...)
 	}
 	sr.mu.Unlock()
@@ -253,13 +279,96 @@ func propsToStructProto(props map[string]string) (*structpb.Struct, error) {
 	return structpb.NewStruct(p)
 }
 
-func isCol1Insertion(s engine.Span) bool {
+func readFileLines(root, file string) ([]string, error) {
+	if root == "" || file == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(filepath.Join(root, file))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return strings.SplitAfter(string(b), "\n"), nil
+}
+
+func isZeroLengthInsertion(s engine.Span) bool {
 	return s.Start.Line > 0 &&
-		s.Start.Col == 1 &&
-		s.End.Col == 1 &&
+		s.Start.Col > 0 &&
+		s.End.Col == s.Start.Col &&
 		(s.End.Line == 0 || s.End.Line == s.Start.Line)
 }
 
+// expandZeroLengthInsertion widens a same-line zero-length insertion so
+// downstream consumers that treat equal start and end columns as a whole-line
+// range (such as AyeAye, which drops the columns and applies the fix at column
+// 0) or misapply column-1 insertions (PolyGerrit) preserve the insertion point.
+// Standalone column-1 insertions expand to the whole line (matching
+// replacementsForDiff); all other insertions expand by one rune to the left,
+// falling back to one rune to the right when at column 1 or blocked by another
+// edit in the same fix.
+func expandZeroLengthInsertion(edits []engine.Edit, idx int, fileLines []string) engine.Edit {
+	ed := edits[idx]
+	span := ed.Span
+	if !isZeroLengthInsertion(span) {
+		return ed
+	}
+	line := span.Start.Line
+	lineIdx := line - 1
+	if lineIdx >= len(fileLines) || fileLines[lineIdx] == "" {
+		return ed
+	}
+	rawLine := fileLines[lineIdx]
+	// Require valid UTF-8 so protojson.Marshal succeeds in Close().
+	if !utf8.ValidString(rawLine) {
+		return ed
+	}
+	if span.Start.Col == 1 && !otherEditTouchesLine(edits, idx, line) {
+		return engine.Edit{
+			Span: engine.Span{
+				Start: engine.Cursor{Line: line},
+				End:   engine.Cursor{Line: line},
+			},
+			Replacement: ed.Replacement + rawLine,
+		}
+	}
+	lineText := strings.TrimSuffix(strings.TrimSuffix(rawLine, "\n"), "\r")
+	byteOff := span.Start.Col - 1
+	if byteOff > len(lineText) || (byteOff < len(lineText) && !utf8.RuneStart(lineText[byteOff])) {
+		return ed
+	}
+	if byteOff > 0 {
+		_, size := utf8.DecodeLastRuneInString(lineText[:byteOff])
+		startCol := span.Start.Col - size
+		if !overlapsOtherEdit(edits, idx, line, startCol, span.Start.Col) {
+			return engine.Edit{
+				Span: engine.Span{
+					Start: engine.Cursor{Line: line, Col: startCol},
+					End:   engine.Cursor{Line: line, Col: span.Start.Col},
+				},
+				Replacement: lineText[byteOff-size:byteOff] + ed.Replacement,
+			}
+		}
+	}
+	if byteOff < len(lineText) {
+		_, size := utf8.DecodeRuneInString(lineText[byteOff:])
+		endCol := span.Start.Col + size
+		if !overlapsOtherEdit(edits, idx, line, span.Start.Col, endCol) {
+			return engine.Edit{
+				Span: engine.Span{
+					Start: engine.Cursor{Line: line, Col: span.Start.Col},
+					End:   engine.Cursor{Line: line, Col: endCol},
+				},
+				Replacement: ed.Replacement + lineText[byteOff:byteOff+size],
+			}
+		}
+	}
+	return ed
+}
+
+// otherEditTouchesLine reports whether any edit in edits other than idx covers
+// any part of line.
 func otherEditTouchesLine(edits []engine.Edit, idx, line int) bool {
 	for j, other := range edits {
 		if j == idx {
@@ -269,7 +378,44 @@ func otherEditTouchesLine(edits []engine.Edit, idx, line int) bool {
 			return true
 		}
 		endLine := max(other.Span.End.Line, other.Span.Start.Line)
+		if endLine > other.Span.Start.Line && other.Span.End.Col == 1 {
+			// A multi-line edit ending at column 1 stops before the first
+			// byte of its end line. Counting that line as touched would leave
+			// an insertion on it unexpanded if the line is empty, since there
+			// is no neighboring rune to expand over instead.
+			endLine--
+		}
 		if line >= other.Span.Start.Line && line <= endLine {
+			return true
+		}
+	}
+	return false
+}
+
+// overlapsOtherEdit reports whether the non-empty 1-based half-open column
+// range [startCol, endCol) on line overlaps any edit in edits other than idx.
+func overlapsOtherEdit(edits []engine.Edit, idx, line, startCol, endCol int) bool {
+	for j, other := range edits {
+		if j == idx {
+			continue
+		}
+		if other.Span.Start.Line == 0 {
+			return true
+		}
+		otherEndLine := max(other.Span.End.Line, other.Span.Start.Line)
+		if line < other.Span.Start.Line || line > otherEndLine {
+			continue
+		}
+		otherStartCol := 1
+		if line == other.Span.Start.Line {
+			otherStartCol = max(other.Span.Start.Col, 1)
+		}
+		// End.Col == 0 represents the end of the line.
+		otherEndCol := 0
+		if line == otherEndLine {
+			otherEndCol = other.Span.End.Col
+		}
+		if otherStartCol < endCol && (otherEndCol == 0 || startCol < otherEndCol) {
 			return true
 		}
 	}
