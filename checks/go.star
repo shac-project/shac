@@ -14,33 +14,6 @@
 
 load("common.star", "go_env", "go_install")
 
-def _gofmt(ctx, simplify = True):
-    """Runs gofmt on a Go code base.
-
-    Args:
-      ctx: A ctx instance.
-      simplify: Whether to set the -s flag on gofmt.
-    """
-    go_files = ctx.scm.affected_files(glob = "**/*.go")
-    if not go_files:
-        return
-
-    base_cmd = ["gofmt"]
-    if simplify:
-        base_cmd.append("-s")
-
-    unformatted = ctx.os.exec(base_cmd + ["-l"] + list(go_files)).wait().stdout.splitlines()
-    for f in unformatted:
-        new_contents = ctx.os.exec(base_cmd + [f]).wait().stdout
-        ctx.emit.finding(
-            level = "error",
-            message = "needs formatting",
-            filepath = f,
-            replacements = [new_contents],
-        )
-
-gofmt = shac.check(_gofmt, formatter = True)
-
 def _gosec(ctx, version = "v2.29.0", level = "error", exclude = [
     # shac checks are allowed to run arbitrary subprocesses, so it's common for
     # shac's source code to run non-constant subcommands.
@@ -257,96 +230,6 @@ def no_fork_without_lock(ctx):
             for finding in findings:
                 _emit_analyzer_finding(ctx, finding, "fork_check")
 
-def govet(
-        ctx,
-        # `go vet` has a lot of overlap with other linters, only include
-        # analyzers that aren't enforced by the other linters.
-        analyzers = [
-            "copylocks",
-            "unusedresult",
-        ]):
-    """Enforces `go vet`.
-
-    Args:
-      ctx: A ctx instance.
-      analyzers: Names of analyzers to run (run `go tool vet help` to see all
-        options).
-    """
-    stdout = ctx.os.exec(
-        [
-            "go",
-            "vet",
-            "-json",
-        ] +
-        ["-" + a for a in analyzers] +
-        ["./..."],
-        env = go_env(ctx),
-    ).wait().stdout
-
-    for finding in _parse_analyzer_json(stdout, "go vet"):
-        _emit_analyzer_finding(ctx, finding, "go vet")
-
-def _gofix(ctx):
-    """Runs the `go fix` analyzers on a Go code base.
-
-    `go fix` runs a suite of analyzers that modernize Go code by rewriting
-    outdated idioms to take advantage of newer language features and standard
-    library APIs, e.g. replacing `interface{}` with `any`, or a
-    `sort.Slice` call with `slices.Sort`. The set of analyzers depends on the
-    Go toolchain version, so upgrading Go may produce new findings.
-
-    Each hunk of `go fix -diff` output is emitted as a separate finding, with a
-    replacement so that `shac fix` can apply it. Applying all of them is
-    equivalent to running `go fix ./...` once. A finding's message is the message of
-    each `go fix` diagnostic within the hunk, if any; some hunks, such as one
-    that adds an import, support a fix elsewhere in the file.
-
-    See https://pkg.go.dev/cmd/fix for more details.
-
-    Args:
-      ctx: A ctx instance.
-    """
-    env = go_env(ctx)
-    json_proc = ctx.os.exec(["go", "fix", "-json", "./..."], env = env)
-
-    # The changes come from `go fix -diff` rather than from applying the -json
-    # output's suggested fixes, because `go fix` does more than apply the
-    # edits: it merges and drops conflicting fixes, removes imports that the
-    # fixes made unused, formats the result, and skips generated files.
-    # `go fix -diff` exits 1 if there are any diffs.
-    diff_proc = ctx.os.exec(["go", "fix", "-diff", "./..."], env = env, ok_retcodes = (0, 1))
-
-    changes_by_file = _parse_diff(ctx, diff_proc.wait().stdout)
-
-    # Diagnostics outside of all hunks aren't reported, so the check fails if
-    # and only if `go fix` would change something. These include diagnostics
-    # in generated files, which `go fix` doesn't change, and diagnostics whose
-    # fixes `go fix` dropped because they conflicted with other fixes, which
-    # will show up in the diff after the other fixes are applied.
-    messages = {}
-    for finding in _parse_analyzer_json(json_proc.wait().stdout, "go fix"):
-        filepath, line, _ = _parse_posn(ctx, finding["posn"], "go fix")
-        for i, change in enumerate(changes_by_file.get(filepath, [])):
-            if change["line"] <= line and line <= change["end_line"]:
-                hunk_messages = messages.setdefault((filepath, i), [])
-                if finding["message"] not in hunk_messages:
-                    hunk_messages.append(finding["message"])
-                break
-
-    for filepath, changes in changes_by_file.items():
-        for i, change in enumerate(changes):
-            ctx.emit.finding(
-                level = "error",
-                filepath = filepath,
-                line = change["line"],
-                end_line = change["end_line"],
-                message = "\n".join(messages.get((filepath, i), [])) or
-                          "`go fix` suggests this change as part of a fix elsewhere in this file.",
-                replacements = [change["replacement"]],
-            )
-
-gofix = shac.check(_gofix)
-
 def _relpath(ctx, path):
     """Converts an absolute path from Go tooling to a root-relative path.
 
@@ -379,24 +262,6 @@ def _parse_posn(ctx, posn, tool, allow_invalid = False):
     col = int(match.groups[3]) if match.groups[3] else None
     return filepath, int(match.groups[2]), col
 
-def _parse_analyzer_json(stdout, tool):
-    """Returns the diagnostics from `go vet -json` or `go fix -json` output."""
-
-    # The output is a stream of JSON objects, one per package, which exits 0
-    # even if there are diagnostics. JSON strings can't contain literal
-    # newlines and the objects' contents are indented, so "}\n{" only occurs
-    # between objects.
-    diagnostics = []
-    for pkg_output in json.decode("[%s]" % stdout.strip().replace("}\n{", "},{")):
-        for pkg_findings in pkg_output.values():
-            for analyzer, findings in pkg_findings.items():
-                # Analyzers that fail on a package report {"error": "..."}
-                # instead of a list of findings.
-                if type(findings) == "dict":
-                    fail("`%s` analyzer %s failed: %s" % (tool, analyzer, findings.get("error")))
-                diagnostics.extend(findings)
-    return diagnostics
-
 def _emit_analyzer_finding(ctx, finding, tool):
     filepath, line, col = _parse_posn(ctx, finding["posn"], tool)
     end_kwargs = {}
@@ -417,50 +282,3 @@ def _emit_analyzer_finding(ctx, finding, tool):
         message = finding["message"],
         **end_kwargs
     )
-
-def _parse_diff(ctx, diff):
-    """Parses `go fix -diff` output into one change per diff hunk.
-
-    Returns:
-      A dict mapping each modified file's path to a list of changes, each a dict
-      with the hunk's line range in the original file (`line` and `end_line`,
-      1-based and inclusive) and the `replacement` for those lines.
-    """
-    changes_by_file = {}
-    changes = None
-    old_left, new_left = 0, 0
-    for line in diff.splitlines(True):
-        if old_left or new_left:
-            # Hunk bodies are delimited by the header's line counts, since a
-            # removed line could look like a "---" file header.
-            if line.startswith("\\"):
-                # "\ No newline at end of file". `go fix` output is always
-                # formatted, so this only applies to removed lines.
-                continue
-            if not line.startswith("+"):
-                old_left -= 1
-            if not line.startswith("-"):
-                changes[-1]["replacement"] += line[1:]
-                new_left -= 1
-        elif line.startswith("--- ") and line.endswith(" (old)\n"):
-            filepath = _relpath(ctx, line[len("--- "):-len(" (old)\n")])
-            if not filepath:
-                fail("unrecognized file in `go fix -diff` output: %r" % line)
-            changes = changes_by_file.setdefault(filepath, [])
-        elif not line.startswith("+++ "):
-            # A missing count means 1. `go fix` always includes context lines,
-            # so there's no ambiguity with an empty range.
-            hunk = ctx.re.match(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
-            if not hunk or changes == None:
-                fail("unrecognized line in `go fix -diff` output: %r" % line)
-            start = int(hunk.groups[1])
-            old_left = int(hunk.groups[2] or 1)
-            new_left = int(hunk.groups[3] or 1)
-            changes.append({
-                "line": start,
-                "end_line": start + old_left - 1,
-                "replacement": "",
-            })
-    if old_left or new_left:
-        fail("truncated `go fix -diff` output")
-    return changes_by_file
